@@ -3,6 +3,7 @@
 #   make fwup BOARD=tab5            build + flash + serial monitor
 #   make fwup BOARD=paper PORT=/dev/ttyUSB0
 #   make fwup-tab5 / fwup-paper     shorthand
+#   make fwup BOARD=paper APP=sketch  another app (src/bin/<APP>.rs)
 #   make help                       list all targets
 
 # WIFI_SSID / WIFI_PASS etc. (see .env.example)
@@ -20,6 +21,8 @@ PROFILE ?= release
 PORT    ?=
 BAUD    ?=
 MONITOR ?= 1
+# Which binary to build: empty = the board's main app, or a src/bin/ name (sketch)
+APP     ?=
 
 ifeq ($(BOARD),tab5)
   TARGET := riscv32imafc-esp-espidf
@@ -35,10 +38,11 @@ endif
 
 BOARD_DIR  := boards/$(BOARD)
 OUT_DIR    := $(BOARD_DIR)/target/$(TARGET)/$(PROFILE)
-ELF        := $(OUT_DIR)/$(CRATE)
+BIN        := $(if $(APP),$(APP),$(CRATE))
+ELF        := $(OUT_DIR)/$(BIN)
 PARTITIONS := partitions.csv
 FLASH_SIZE := 16mb
-IMAGE      := $(OUT_DIR)/$(CRATE)-$(BOARD).bin
+IMAGE      := $(OUT_DIR)/$(BIN)-$(BOARD).bin
 # Bootloader built by esp-idf-sys for this exact sdkconfig (chip revision etc.)
 BOOTLOADER  = $(shell ls -t $(OUT_DIR)/build/esp-idf-sys-*/out/build/bootloader/bootloader.bin 2>/dev/null | head -1)
 
@@ -58,7 +62,7 @@ FLASH_OPTS = --chip $(CHIP) --partition-table $(PARTITIONS) --flash-size $(FLASH
         fwup-tab5 fwup-paper build-tab5 build-paper build-all
 
 help:
-	@echo "Usage: make <target> [BOARD=tab5|paper] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
+	@echo "Usage: make <target> [BOARD=tab5|paper] [APP=sketch] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
 	@echo ""
 	@echo "  setup        install espup/espflash/ldproxy and Rust toolchains (once)"
 	@echo "  build        build firmware for BOARD"
@@ -88,7 +92,7 @@ build:
 	@# so touching that makes it rerun ESP-IDF's (incremental) build.
 	@if [ -d $(BOARD_DIR)/components ] && [ -n "$$(find $(BOARD_DIR)/components -type f -newer $(BOARD_DIR)/sdkconfig.defaults)" ]; then \
 		touch $(BOARD_DIR)/sdkconfig.defaults; fi
-	cd $(BOARD_DIR) && $(WITH_ENV) cargo build $(CARGO_FLAGS)
+	cd $(BOARD_DIR) && $(WITH_ENV) cargo build $(CARGO_FLAGS) --bin $(BIN)
 
 fwup: build flash
 

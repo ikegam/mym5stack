@@ -53,6 +53,7 @@ static esp_lcd_panel_handle_t panel;
 static tab5_lcd_t variant;
 static esp_lcd_touch_handle_t touch;
 static void *frame_buffer;
+static esp_io_expander_handle_t exp1;
 
 esp_err_t tab5_i2c_bus(void **bus)
 {
@@ -136,6 +137,7 @@ esp_err_t tab5_display_init(void **fb, tab5_lcd_t *variant_out)
     esp_io_expander_handle_t exp = NULL;
     ESP_RETURN_ON_ERROR(esp_io_expander_new_i2c_pi4ioe5v6408(i2c_bus, ESP_IO_EXPANDER_I2C_PI4IOE5V6408_ADDRESS_LOW,
                         &exp), TAG, "io expander");
+    exp1 = exp;
     /* LCD_EN is released (pulled up, open drain) rather than driven high. */
     esp_io_expander_set_pullupdown(exp, EXP_LCD_EN, IO_EXPANDER_PULL_UP);
     esp_io_expander_set_dir(exp, EXP_LCD_EN, IO_EXPANDER_INPUT);
@@ -314,6 +316,18 @@ esp_err_t tab5_wifi_power(bool on)
         i2c_master_transmit_receive(exp2, &regs[i], 1, &val[i], 1, 50);
     }
     ESP_LOGI(TAG, "expander2: dir=%02x out=%02x hiz=%02x in=%02x", val[0], val[1], val[2], val[3]);
+    return ESP_OK;
+}
+
+/* EXT5V_EN on IO expander 1 pin 2. M5Unified switches it with the pull-up
+ * (on) / pull-down (off) like LCD_EN, so do the same. */
+esp_err_t tab5_ext5v_power(bool on)
+{
+    ESP_RETURN_ON_FALSE(exp1, ESP_ERR_INVALID_STATE, TAG, "display not initialized");
+    esp_io_expander_set_pullupdown(exp1, IO_EXPANDER_PIN_NUM_2, on ? IO_EXPANDER_PULL_UP : IO_EXPANDER_PULL_DOWN);
+    esp_io_expander_set_dir(exp1, IO_EXPANDER_PIN_NUM_2, IO_EXPANDER_OUTPUT);
+    esp_io_expander_set_level(exp1, IO_EXPANDER_PIN_NUM_2, on);
+    ESP_LOGI(TAG, "EXT5V %s", on ? "on" : "off");
     return ESP_OK;
 }
 

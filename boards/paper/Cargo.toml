@@ -8,6 +8,11 @@ resolver = "2"
 name = "m5-paper"
 harness = false # no test harness on target
 
+# Shared sketchbook over a Grove cable to the other board: `make fwup APP=sketch`
+[[bin]]
+name = "sketch"
+harness = false
+
 [profile.release]
 opt-level = "s"
 

@@ -56,6 +56,27 @@ impl<'d> Gt911<'d> {
         self.i2c.write(self.addr, &[hi, lo, 0], BLOCK)?;
         Ok(tap)
     }
+
+    /// The raw touch position (portrait 540x960, the panel's own frame)
+    /// when the controller has a new report: `Some(None)` = lifted,
+    /// `None` = nothing new.
+    #[allow(dead_code)]
+    pub fn poll(&mut self) -> Result<Option<Option<(i32, i32)>>> {
+        let mut status = [0u8];
+        read(&mut self.i2c, self.addr, REG_STATUS, &mut status)?;
+        if status[0] & 0x80 == 0 {
+            return Ok(None);
+        }
+        let mut pos = None;
+        if status[0] & 0x0f > 0 {
+            let mut p = [0u8; 4];
+            read(&mut self.i2c, self.addr, REG_POINT1, &mut p)?;
+            pos = Some((u16::from_le_bytes([p[0], p[1]]) as i32, u16::from_le_bytes([p[2], p[3]]) as i32));
+        }
+        let [hi, lo] = REG_STATUS.to_be_bytes();
+        self.i2c.write(self.addr, &[hi, lo, 0], BLOCK)?;
+        Ok(Some(pos))
+    }
 }
 
 fn read(i2c: &mut I2cDriver, addr: u8, reg: u16, buf: &mut [u8]) -> Result<()> {

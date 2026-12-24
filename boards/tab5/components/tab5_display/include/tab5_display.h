@@ -41,6 +41,18 @@ bool tab5_touch_read(uint16_t *x, uint16_t *y);
 /* Powers the ESP32-C6 WiFi co-processor (IO expander 2, pin 0). */
 esp_err_t tab5_wifi_power(bool on);
 
+/* 5 V on Port A and the expansion connectors (IO expander 1, pin 2). */
+esp_err_t tab5_ext5v_power(bool on);
+
+/* Tab5 Keyboard on ExtPort1 (I2C 0x6D, SDA G0 / SCL G1) in character mode.
+ * ESP_ERR_NOT_FOUND when it is not attached. */
+esp_err_t tab5_keyboard_init(void);
+
+/* Next key event: its UTF-8 characters into buf (up to cap bytes) and the
+ * modifier byte. Returns the character count, 0 when nothing is queued,
+ * -1 on a bus error. */
+int tab5_keyboard_read(uint8_t *modifier, char *buf, int cap);
+
 #ifdef __cplusplus
 }
 #endif

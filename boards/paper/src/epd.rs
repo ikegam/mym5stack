@@ -173,7 +173,9 @@ impl<'d> It8951<'d> {
 
     /// Upload `fb` region (x, w multiples of 4) and refresh it on the panel.
     pub fn update(&mut self, fb: &Framebuffer, x: u32, y: u32, w: u32, h: u32, mode: Mode) -> Result<()> {
-        let (x, w) = (x & !3, (w + 3) & !3);
+        // Widen to 4-pixel boundaries on both sides (aligning x alone could
+        // cut off the right edge).
+        let (x, w) = (x & !3, ((x + w + 3) & !3) - (x & !3));
         self.wait_display()?;
         self.command_args(
             CMD_LD_IMG_AREA,

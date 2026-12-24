@@ -11,6 +11,7 @@ pub mod japan_map;
 pub mod llm;
 pub mod names;
 pub mod ports;
+pub mod sketch;
 pub mod sniff;
 pub mod tab5_ui;
 pub mod ui;

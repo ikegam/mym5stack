@@ -149,6 +149,18 @@ impl Offscreen {
 }
 
 impl Lcd {
+    /// Inverts the colors in `r`; doing it twice restores them (text caret).
+    #[allow(dead_code)]
+    pub fn invert(&mut self, r: &Rectangle) {
+        let r = r.intersection(&self.bounding_box());
+        for y in r.rows() {
+            let row = (y as u32 * WIDTH) as usize + r.top_left.x as usize;
+            for px in &mut self.fb[row..row + r.size.width as usize] {
+                *px = !*px;
+            }
+        }
+    }
+
     /// Copies an off-screen buffer into place and shows it.
     pub fn blit(&mut self, off: &Offscreen) {
         let start = (off.y0 as u32 * WIDTH) as usize;

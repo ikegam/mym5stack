@@ -6,6 +6,7 @@
 use core::convert::Infallible;
 use embedded_graphics::pixelcolor::{Gray4, GrayColor};
 use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::Rectangle;
 
 pub struct Framebuffer {
     width: u32,
@@ -83,6 +84,46 @@ impl DrawTarget for Framebuffer {
     }
 }
 
+/// The framebuffer seen in portrait, rotated 90° from the IT8951's native
+/// landscape frame the same way the M5Paper's touch panel reports
+/// (portrait (x, y) is landscape (y, height - 1 - x)).
+pub struct Portrait<'a>(pub &'a mut Framebuffer);
+
+impl Portrait<'_> {
+    /// The landscape area holding portrait area `r`.
+    pub fn to_landscape(&self, r: Rectangle) -> Rectangle {
+        let h = self.0.height as i32;
+        Rectangle::new(
+            Point::new(r.top_left.y, h - r.top_left.x - r.size.width as i32),
+            Size::new(r.size.height, r.size.width),
+        )
+    }
+}
+
+impl OriginDimensions for Portrait<'_> {
+    fn size(&self) -> Size {
+        Size::new(self.0.height, self.0.width)
+    }
+}
+
+impl DrawTarget for Portrait<'_> {
+    type Color = Gray4;
+    type Error = Infallible;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        let (w, h) = (self.0.height as i32, self.0.width as i32);
+        for Pixel(p, c) in pixels {
+            if p.x >= 0 && p.y >= 0 && p.x < w && p.y < h {
+                self.0.set(p.y as u32, (w - 1 - p.x) as u32, c.luma());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +135,18 @@ mod tests {
         Pixel(Point::new(1, 0), Gray4::new(0x2)).draw(&mut fb).unwrap();
         Pixel(Point::new(3, 0), Gray4::BLACK).draw(&mut fb).unwrap();
         assert_eq!(fb.row(0, 0, 4), &[0x12, 0xf0]);
+    }
+
+    #[test]
+    fn portrait_rotation() {
+        let mut fb = Framebuffer::new(8, 4);
+        let mut p = Portrait(&mut fb);
+        assert_eq!(p.size(), Size::new(4, 8));
+        Pixel(Point::new(0, 0), Gray4::BLACK).draw(&mut p).unwrap();
+        Pixel(Point::new(3, 7), Gray4::new(1)).draw(&mut p).unwrap();
+        let r = p.to_landscape(Rectangle::new(Point::new(0, 0), Size::new(1, 1)));
+        assert_eq!(r, Rectangle::new(Point::new(0, 3), Size::new(1, 1)));
+        assert_eq!(fb.get(0, 3), 0);
+        assert_eq!(fb.get(7, 0), 1);
     }
 }

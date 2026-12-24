@@ -82,6 +82,32 @@ corner to pick another one on a map of Japan; the choice is saved to
 (source: 地球地図日本, GSI) with
 `cargo run --release --example japan_map_gen -- japan.geojson src/japan_map.bin`.
 
+## Shared sketch (Tab5 ↔ M5Paper over Port A)
+
+A second app for both boards: join the red Port A sockets with a Grove cable
+and whatever is drawn on one screen appears on the other.
+
+```sh
+make fwup BOARD=tab5  APP=sketch
+make fwup BOARD=paper APP=sketch
+```
+
+- The two signal wires are used as a 115200-baud UART, not I2C:
+  Tab5 TX G53 / RX G54, M5Paper TX G32 / RX G25 (the cable is straight
+  through, so SDA meets SDA and each TX lands on the other RX).
+- Tab5: five colors, eraser, thin/thick pen, CLEAR, and a link indicator
+  showing the peer board. The M5Paper (held upright) draws in black;
+  colors from the Tab5 show as black there. Its side-wheel push toggles
+  the eraser.
+- With the Tab5 Keyboard attached, typing puts text at the blinking caret on
+  both screens (touch the canvas to move it; Enter / Backspace work). The
+  thick pen types large letters, in the current color.
+- Each board keeps its stroke history and replays it when the peer reboots
+  or the cable is plugged back in, so the two canvases catch up.
+- Protocol, sync and toolbar live in `common/src/sketch.rs` (host-tested);
+  preview both screens with
+  `cd common && cargo run --example sketch_preview -- tab5.ppm paper.pgm`.
+
 ## Notes
 
 - Tab5 uses pre-v3 ESP32-P4 silicon, so `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`

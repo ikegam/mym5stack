@@ -87,15 +87,31 @@ save you (and your user's tokens) from re-discovering it.
 - microSD: enable LDO channel 4 at 3.3 V first; SDMMC0 4-bit
   (CMD 44, CLK 43, D0–D3 39–42).
 - Internal I2C bus: port 1, SDA 31 / SCL 32 (touch, IO expanders).
-- Tab5 Keyboard (A164, not used yet): I2C 0x6D on Ext.Port1 (SDA G0, SCL G1,
-  INT G50); reg 0x10 = 2 selects character mode, then read length at 0x40 and
-  characters from 0x50. Reference: m5stack/M5Unit-KEYBOARD.
+- Tab5 Keyboard (A164): I2C 0x6D on Ext.Port1 (SDA G0, SCL G1, INT G50);
+  reg 0x10 = 2 selects character mode, then 0x40 gives the event length
+  (modifier byte + UTF-8 chars, no +1) and 0x50.. the event. Driver in C
+  (`tab5_keyboard.c`, new i2c_master driver on port 0) — esp-idf-hal's
+  `I2cDriver` is the legacy driver, and IDF aborts if both are used. It
+  answered without EXT5V_EN; the driver turns that on once as a fallback.
+  Reference: m5stack/M5Unit-KEYBOARD `unit_Tab5Keyboard.hpp`.
 
 ## M5Paper hardware
 
 - Hold GPIO2 high in `main` or the board powers off on battery.
 - IT8951 e-paper: manual CS around each SPI exchange, wait for HRDY between
   words; reads need a second, slower SPI device (MISO samples as 0 at 10 MHz).
+
+## Board-to-board link (sketch app)
+
+- Extra apps are `boards/<board>/src/bin/<name>.rs`, built with
+  `make ... APP=<name>`; they pull shared drivers in with `#[path]` modules.
+- Port A pins: Tab5 SDA G53 / SCL G54, M5Paper SDA G25 / SCL G32 (from
+  M5Unified's pin tables; docs.m5stack.com was unreachable). Used as a UART.
+- With only the Tab5 running the link firmware, it logged "bad frames" at the
+  heartbeat rate — probably the undriven RX wire picking up its own TX.
+  Own Hellos are ignored in case one echoes back intact.
+- `UartRxDriver::read` waits for the whole buffer or the timeout; read one
+  byte with `BLOCK`, then the rest with `NON_BLOCK`, for low latency.
 
 ## Japanese text and the LLM
 
