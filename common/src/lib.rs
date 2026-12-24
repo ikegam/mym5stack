@@ -10,7 +10,11 @@ pub mod fb;
 pub mod japan_map;
 pub mod llm;
 pub mod names;
+#[cfg(feature = "news")]
+pub mod news;
 pub mod ports;
+#[cfg(feature = "news")]
+pub mod rss;
 pub mod sketch;
 pub mod sniff;
 pub mod tab5_ui;

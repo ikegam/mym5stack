@@ -39,6 +39,12 @@ save you (and your user's tokens) from re-discovering it.
 - Managed components: pin versions in `[package.metadata.esp-idf-sys]`.
   `esp_wifi_remote 1.1.6` + `esp_hosted 2.0.17` work with IDF v5.5.1;
   older pairs (0.8.x / 1.4.x) fail to compile against it.
+- C code in Rust crates (`cc` crate, e.g. `sparsexml/`): for the M5Paper, `cc`
+  picks a generic big-endian Xtensa gcc ("compiled for a big endian system" at
+  link time). `CC_xtensa_esp32_espidf` in `boards/paper/.cargo/config.toml`
+  fixes that; Tab5 does not build any such crate yet.
+- `common`'s `news` feature pulls in `sparsexml`; plain `cargo test` in
+  `common/` skips it, `make test` does not.
 - `opt-level = "s"` for the firmware but `opt-level = 3` for `m5-common`
   (hot loops live there) via `[profile.release.package.m5-common]`.
 
@@ -100,6 +106,13 @@ save you (and your user's tokens) from re-discovering it.
 - Hold GPIO2 high in `main` or the board powers off on battery.
 - IT8951 e-paper: manual CS around each SPI exchange, wait for HRDY between
   words; reads need a second, slower SPI device (MISO samples as 0 at 10 MHz).
+- Light sleep (news app): GPIO 36 (touch INT) and 37–39 (wheel) wake it on low
+  level. Configure GPIO36 as an input first, or it always reads low. Stop WiFi
+  before sleeping, hold GPIO2, and keep other threads off the I2C bus.
+- The GT911 keeps running with the e-paper power (GPIO23) off. After turning
+  it back on, run `It8951::init` and refresh with GC16.
+- Built firmware (and flash dumps) contain the WiFi credentials in plain text;
+  don't publish them.
 
 ## Board-to-board link (sketch app)
 
@@ -115,7 +128,9 @@ save you (and your user's tokens) from re-discovering it.
 
 ## Japanese text and the LLM
 
-- Japanese text: `u8g2-fonts` `u8g2_font_b16_t_japanese3` scaled 2x. It lacks
+- Japanese text: `u8g2-fonts` `u8g2_font_b16_t_japanese3` scaled 2x.
+  With `VerticalPosition::Top`, kanji and brackets rise up to 3 px above the
+  given y, so leave room when drawing into a small buffer. It lacks
   some symbols (e.g. ℃ — write 度); `common/examples/ja_glyphs.rs` lists gaps.
 - LLM: llama2.c-format models quantized to a custom Q8_0 `.q8`
   (`common/examples/llm.rs quantize`), loaded from microSD into PSRAM.

@@ -27,7 +27,8 @@ pub struct ApInfo {
     pub rssi: i8,
 }
 
-pub fn connect(
+/// Set up the station without starting the radio.
+pub fn create(
     modem: Modem<'static>,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
@@ -44,6 +45,17 @@ pub fn connect(
     // DHCP option 12; must be set before the DHCP client starts.
     let host = CString::new(HOSTNAME)?;
     esp!(unsafe { sys::esp_netif_set_hostname(wifi.wifi().sta_netif().handle(), host.as_ptr()) })?;
+    Ok(wifi)
+}
+
+pub fn connect(
+    modem: Modem<'static>,
+    sysloop: EspSystemEventLoop,
+    nvs: EspDefaultNvsPartition,
+    ssid: &str,
+    pass: &str,
+) -> Result<BlockingWifi<EspWifi<'static>>> {
+    let mut wifi = create(modem, sysloop, nvs, ssid, pass)?;
     wifi.start()?;
     log::info!("connecting to {ssid}...");
     wifi.connect()?;

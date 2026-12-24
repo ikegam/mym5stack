@@ -1,0 +1,9 @@
+[package]
+name = "sparsexml"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust wrapper for the SparseXML streaming XML parser (C)"
+links = "sparsexml"
+
+[build-dependencies]
+cc = "1"

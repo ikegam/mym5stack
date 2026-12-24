@@ -65,11 +65,18 @@ impl<'d> It8951<'d> {
     pub fn new(
         spi: Spi<'d>,
         spi_rd: Spi<'d>,
-        mut cs: PinDriver<'d, Output>,
+        cs: PinDriver<'d, Output>,
         busy: PinDriver<'d, Input>,
     ) -> Result<Self> {
-        cs.set_high()?;
         let mut epd = Self { spi, spi_rd, cs, busy, width: 0, height: 0 };
+        epd.init()?;
+        Ok(epd)
+    }
+
+    /// Set up the controller after its power was turned on.
+    pub fn init(&mut self) -> Result<()> {
+        let epd = self;
+        epd.cs.set_high()?;
         epd.command(CMD_SYS_RUN)?;
 
         epd.command(CMD_GET_DEV_INFO)?;
@@ -90,7 +97,17 @@ impl<'d> It8951<'d> {
         epd.write_reg(REG_LISAR + 2, (buf_addr >> 16) as u16)?;
         epd.write_reg(REG_LISAR, buf_addr as u16)?;
         epd.command_args(CMD_VCOM, &[1, VCOM_MV])?;
-        Ok(epd)
+        Ok(())
+    }
+
+    /// Call before turning the controller's power off (the panel keeps its
+    /// image): waits for the last refresh, then stops driving chip select,
+    /// which would feed the unpowered chip.
+    #[allow(dead_code)]
+    pub fn prepare_power_off(&mut self) -> Result<()> {
+        self.wait_display()?;
+        self.cs.set_low()?;
+        Ok(())
     }
 
     fn wait_ready(&mut self) -> Result<()> {

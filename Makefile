@@ -21,7 +21,7 @@ PROFILE ?= release
 PORT    ?=
 BAUD    ?=
 MONITOR ?= 1
-# Which binary to build: empty = the board's main app, or a src/bin/ name (sketch)
+# Which binary to build: empty = the board's main app, or a src/bin/ name (sketch, news)
 APP     ?=
 
 ifeq ($(BOARD),tab5)
@@ -62,7 +62,7 @@ FLASH_OPTS = --chip $(CHIP) --partition-table $(PARTITIONS) --flash-size $(FLASH
         fwup-tab5 fwup-paper build-tab5 build-paper build-all
 
 help:
-	@echo "Usage: make <target> [BOARD=tab5|paper] [APP=sketch] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
+	@echo "Usage: make <target> [BOARD=tab5|paper] [APP=sketch|news] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
 	@echo ""
 	@echo "  setup        install espup/espflash/ldproxy and Rust toolchains (once)"
 	@echo "  build        build firmware for BOARD"
@@ -72,7 +72,7 @@ help:
 	@echo "  image        write a merged .bin (for web flashers / esptool)"
 	@echo "  erase        erase the whole flash"
 	@echo "  info         show chip/board info"
-	@echo "  test         run host unit tests for common/"
+	@echo "  test         run host unit tests for common/ and sparsexml/"
 	@echo "  preview      render the M5Paper screen with fake data to preview.png"
 	@echo "  llm-model    download + int8-quantize stories15M (en, ja) into llm/ (copy to the Tab5 SD card)"
 	@echo "  clean        cargo clean for BOARD"
@@ -114,7 +114,8 @@ info:
 	espflash board-info $(PORT_ARG) --chip $(CHIP)
 
 test:
-	cd common && cargo test
+	cd common && cargo test --all-features
+	cd sparsexml && cargo test
 
 preview:
 	cd common && cargo run -q --example preview -- ../preview.pgm --active
@@ -142,7 +143,7 @@ clean:
 	cd $(BOARD_DIR) && cargo clean
 
 distclean:
-	rm -rf boards/*/target boards/*/.embuild common/target
+	rm -rf boards/*/target boards/*/.embuild common/target sparsexml/target
 
 fwup-%:
 	$(MAKE) fwup BOARD=$*

@@ -13,6 +13,11 @@ harness = false # no test harness on target
 name = "sketch"
 harness = false
 
+# RSS headlines, parsed with SparseXML: `make fwup BOARD=paper APP=news`
+[[bin]]
+name = "news"
+harness = false
+
 [profile.release]
 opt-level = "s"
 
@@ -25,7 +30,7 @@ anyhow = "1"
 log = "0.4"
 esp-idf-svc = "0.53"
 embedded-graphics = "0.8"
-m5-common = { path = "../../common" }
+m5-common = { path = "../../common", features = ["news"] }
 
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/mdns", version = "1.14" }

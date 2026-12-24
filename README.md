@@ -20,6 +20,7 @@ Rust (std, ESP-IDF v5.5 via `esp-idf-svc`) firmware for two boards:
 Makefile            build / flash entry point
 partitions.csv      shared 16MB partition table (6MB app + 9.9MB spiffs)
 common/             board-independent logic (host-testable, no ESP-IDF deps)
+sparsexml/          Rust wrapper for the SparseXML C parser
 boards/tab5/        Tab5 binary crate   (.cargo/config.toml, sdkconfig.defaults)
 boards/paper/       M5Paper binary crate
 ```
@@ -108,6 +109,35 @@ make fwup BOARD=paper APP=sketch
   preview both screens with
   `cd common && cargo run --example sketch_preview -- tab5.ppm paper.pgm`.
 
+## News reader (M5Paper) — SparseXML from Rust
+
+Shows the headlines of an RSS feed
+([日経ビジネス電子版](https://business.nikkei.com/rss/sns/nb.rdf)) on the
+e-paper. It is also a sample for
+[SparseXML](https://github.com/ikegam/sparsexml), a streaming XML parser in C,
+called from Rust.
+
+```sh
+make fwup BOARD=paper APP=news
+```
+
+- Hold the board upright, turned 90° to the right from the LAN monitor.
+- List: roll the side wheel to change pages, tap a headline to read its
+  summary, push the wheel to reload. Article: roll for the previous/next one,
+  push for a QR code of its address, tap to go back. The feed is reloaded
+  every hour.
+- For battery life the radio is only on while fetching, and after 30 s without
+  input the e-paper controller is powered off and the ESP32 light-sleeps. A
+  touch or the wheel wakes it.
+- `sparsexml/` is the wrapper crate: the unmodified C sources in `csrc/`
+  (built by `build.rs`), and a safe `Parser` that hands each `Event` to a
+  closure.
+- `common/src/rss.rs` builds the feed from those events while it downloads, so
+  the XML never has to fit in memory; `common/src/news.rs` draws the screens.
+- Change `FEED_URL` in `boards/paper/src/bin/news.rs` for another RSS 1.0/2.0
+  feed (UTF-8). Preview a saved one on the host with
+  `cd common && cargo run --features news --example news_preview -- feed.xml list.pgm article.pgm qr.pgm`.
+
 ## Notes
 
 - Tab5 uses pre-v3 ESP32-P4 silicon, so `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`
@@ -118,4 +148,5 @@ make fwup BOARD=paper APP=sketch
 ## License
 
 BSD 4-clause, see [LICENSE](LICENSE). Files derived from Espressif's BSP stay
-under Apache-2.0, and the Japan map data comes from 地球地図日本 (GSI).
+under Apache-2.0, `sparsexml/csrc/` has its own BSD 4-clause
+[LICENSE](sparsexml/csrc/LICENSE), and the Japan map data comes from 地球地図日本 (GSI).

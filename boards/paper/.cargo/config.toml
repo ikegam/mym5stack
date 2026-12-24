@@ -14,3 +14,7 @@ ESP_IDF_VERSION = "v5.5.1"
 # Share one ESP-IDF checkout/toolchain (~/.espressif) between both boards
 ESP_IDF_TOOLS_INSTALL_DIR = "global"
 ESP_IDF_SDKCONFIG_DEFAULTS = { value = "sdkconfig.defaults", relative = true }
+# For C in Rust crates (sparsexml): cc picks a generic big-endian Xtensa gcc by
+# itself. Flags as in ESP-IDF's own build.
+CC_xtensa_esp32_espidf = "xtensa-esp32-elf-gcc"
+CFLAGS_xtensa_esp32_espidf = "-mlongcalls -mfix-esp32-psram-cache-issue -mfix-esp32-psram-cache-strategy=memw"

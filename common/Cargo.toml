@@ -9,4 +9,13 @@ log = "0.4"
 embedded-graphics = "0.8"
 serde_json = "1"
 u8g2-fonts = "0.8"
+sparsexml = { path = "../sparsexml", optional = true }
+qrcodegen = { version = "1.8", optional = true }
 
+[features]
+# RSS reader (M5Paper news app); compiles the SparseXML C sources
+news = ["dep:sparsexml", "dep:qrcodegen"]
+
+[[example]]
+name = "news_preview"
+required-features = ["news"]

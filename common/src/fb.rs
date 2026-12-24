@@ -90,6 +90,11 @@ impl DrawTarget for Framebuffer {
 pub struct Portrait<'a>(pub &'a mut Framebuffer);
 
 impl Portrait<'_> {
+    /// Portrait position of a landscape one on a panel `height` pixels high.
+    pub fn from_landscape(p: Point, height: u32) -> Point {
+        Point::new(height as i32 - 1 - p.y, p.x)
+    }
+
     /// The landscape area holding portrait area `r`.
     pub fn to_landscape(&self, r: Rectangle) -> Rectangle {
         let h = self.0.height as i32;
@@ -147,6 +152,7 @@ mod tests {
         let r = p.to_landscape(Rectangle::new(Point::new(0, 0), Size::new(1, 1)));
         assert_eq!(r, Rectangle::new(Point::new(0, 3), Size::new(1, 1)));
         assert_eq!(fb.get(0, 3), 0);
+        assert_eq!(Portrait::from_landscape(Point::new(7, 0), 4), Point::new(3, 7));
         assert_eq!(fb.get(7, 0), 1);
     }
 }
