@@ -1,15 +1,17 @@
 //! The Tab5 as station 10.220.0.N of the IP network over LoRa (`e220 net` on
-//! the computers): it answers pings, and shows text sent to UDP port 5000.
-//! Nothing more, so it needs no IP stack.
+//! the computers): it answers pings and CoAP requests, and shows text sent to UDP
+//! port 5000. Nothing more, so it needs no IP stack.
 
 use std::collections::VecDeque;
 
+use super::e220::coap::{self, printable, Handled, Post, Server};
 use super::e220::ip::{self, Assembler, Filter, Piece};
 use super::e220::{Config, GAP_MS};
-use super::frame::TEXT_MAX;
 
 pub const NET: [u8; 3] = [10, 220, 0];
 pub const PORT: u16 = 5000;
+/// Longest payload of a radio packet.
+const RADIO_MAX: usize = 197;
 const ARRIVED: &str = "Tab5に届きました\n";
 const REFUSED: &str = "UTF-8の文字を120バイトまで送れます\n";
 
@@ -19,13 +21,33 @@ pub enum Taken {
     Other,
     /// More of it follows. Sending now would lose that.
     More,
-    /// A whole packet, or a useless one, and the text to show.
-    Done(Option<String>),
+    /// A whole packet, or a useless one, and what it brought.
+    Done(Option<Got>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Got {
+    /// Text to port 5000.
+    Text(String),
+    /// A CoAP message from this station, already confirmed. May be a repeat.
+    Post(u8, Post),
+    /// A CoAP request that brought no message.
+    Request(u8),
+    /// Maybe the answer to a CoAP request of ours.
+    Answer(u8, Vec<u8>),
+}
+
+/// A CoAP request to `home`, as a radio packet. It always fits into one.
+pub fn request(me: u8, home: u8, id: u8, coap: &[u8]) -> Vec<u8> {
+    let at = |n| ([NET[0], NET[1], NET[2], n], coap::PORT);
+    let packet = ip::udp_packet(at(me), at(home), coap).unwrap_or_default();
+    ip::split(&packet, me, id, RADIO_MAX).and_then(|p| p.into_iter().next()).unwrap_or_default()
 }
 
 pub struct Host {
     filter: Filter,
     assembler: Assembler,
+    server: Server,
     /// Longest radio packet.
     max: usize,
     id: u8,
@@ -38,8 +60,9 @@ impl Host {
     /// `id` should be random, see [`ip::split`].
     pub fn new(config: &Config, id: u8) -> Self {
         Self {
-            filter: Filter { net: NET, me: config.address as u8, ports: vec![PORT] },
+            filter: Filter { net: NET, me: config.address as u8, ports: vec![PORT, coap::PORT] },
             assembler: Assembler::default(),
+            server: Server::default(),
             max: config.max_payload(config.channel),
             id,
             out: VecDeque::new(),
@@ -47,8 +70,9 @@ impl Host {
         }
     }
 
-    /// Takes a payload without a format, without its RSSI.
-    pub fn receive(&mut self, data: &[u8], now: u64) -> Taken {
+    /// Takes a payload without a format, without its RSSI. `status`: for those
+    /// who ask.
+    pub fn receive(&mut self, data: &[u8], now: u64, status: impl FnOnce() -> String) -> Taken {
         let (from, packet) = match self.assembler.feed(data) {
             Piece::Other => return Taken::Other,
             Piece::More => return Taken::More,
@@ -62,7 +86,19 @@ impl Host {
             self.answer(from, &reply, now);
             return Taken::Done(None);
         }
-        let Some(d) = ip::datagram(&packet).filter(|d| d.destination.1 == PORT) else { return Taken::Done(None) };
+        let Some(d) = ip::datagram(&packet) else { return Taken::Done(None) };
+        if d.destination.1 == coap::PORT {
+            let Handled::Request { reply, post } = self.server.receive(now, d.source, d.data, &status()) else {
+                return Taken::Done(Some(Got::Answer(from, d.data.to_vec())));
+            };
+            if let Some(p) = reply.and_then(|r| ip::udp_packet(d.destination, d.source, &r)) {
+                self.answer(from, &p, now);
+            }
+            return Taken::Done(Some(post.map_or(Got::Request(from), |p| Got::Post(from, p))));
+        }
+        if d.destination.1 != PORT {
+            return Taken::Done(None);
+        }
         let text = printable(d.data);
         // Two stations that answer each other's answers would never stop.
         if d.source.1 != PORT {
@@ -71,7 +107,7 @@ impl Host {
                 self.answer(from, &p, now);
             }
         }
-        Taken::Done(text)
+        Taken::Done(text.map(Got::Text))
     }
 
     /// An answer that is still waiting is out of date by now.
@@ -101,14 +137,6 @@ impl Host {
     }
 }
 
-/// The text of a message, if it is one: like those typed at home, but it comes
-/// from any program, so nothing about it is certain.
-fn printable(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?.trim();
-    let good = !text.is_empty() && text.len() <= TEXT_MAX;
-    good.then(|| text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,9 +153,9 @@ mod tests {
         let pieces = ip::split(packet, 1, 9, 197).unwrap();
         let (last, first) = pieces.split_last().unwrap();
         for p in first {
-            assert_eq!(h.receive(p, 100), Taken::More);
+            assert_eq!(h.receive(p, 100, String::new), Taken::More);
         }
-        h.receive(last, 100)
+        h.receive(last, 100, || "rssi=-30".into())
     }
 
     /// The answer, put together by the other side.
@@ -148,7 +176,7 @@ mod tests {
     fn text_is_shown_and_confirmed() {
         let mut h = host();
         let p = ip::udp_packet(PC, ME, "こんにちは\x1b[2J\n".as_bytes()).unwrap();
-        assert_eq!(give(&mut h, &p), Taken::Done(Some("こんにちは [2J".into())));
+        assert_eq!(give(&mut h, &p), Taken::Done(Some(Got::Text("こんにちは [2J".into()))));
         assert_eq!(h.packet(100), None); // a moment for the other modem
         let a = answer(&mut h).unwrap();
         let d = ip::datagram(&a).unwrap();
@@ -166,10 +194,38 @@ mod tests {
     }
 
     #[test]
+    fn coap_from_and_to_home() {
+        let (mut h, me) = (host(), (ME.0, coap::PORT));
+        let post = Post { id: Some(1), written: 5, text: "公園".into() };
+        let p = ip::udp_packet(PC, me, &post.request(77)).unwrap();
+        for new in [true, false] {
+            let got = if new { Got::Post(1, post.clone()) } else { Got::Request(1) };
+            assert_eq!(give(&mut h, &p), Taken::Done(Some(got)));
+            let a = answer(&mut h).unwrap();
+            let d = ip::datagram(&a).unwrap();
+            assert_eq!((d.source, d.destination, d.data), (me, PC, &[0x60, 0x44, 0, 77][..]));
+        }
+        let status = ip::udp_packet(PC, me, b"\x40\x01\x00\x01\xB6status").unwrap();
+        assert_eq!(give(&mut h, &status), Taken::Done(Some(Got::Request(1))));
+        assert!(ip::datagram(&answer(&mut h).unwrap()).unwrap().data.ends_with(b"\xFFrssi=-30"));
+        // The other way.
+        let home = (PC.0, coap::PORT);
+        let ack = ip::udp_packet(home, me, &[0x60, 0x44, 0, 9]).unwrap();
+        assert_eq!(give(&mut h, &ack), Taken::Done(Some(Got::Answer(1, vec![0x60, 0x44, 0, 9]))));
+        assert!(!h.busy());
+        let longest = Post { text: "あ".repeat(40), ..post };
+        let sent = request(3, 1, 9, &longest.request(9));
+        assert!(sent.len() <= RADIO_MAX);
+        let Piece::Done { from: 3, packet } = Assembler::default().feed(&sent) else { panic!() };
+        let d = ip::datagram(&packet).unwrap();
+        assert_eq!((d.source, d.destination, d.data), (me, home, &longest.request(9)[..]));
+    }
+
+    #[test]
     fn some_get_no_answer() {
         let mut h = host();
         let from_port_5000 = ip::udp_packet((PC.0, PORT), ME, b"a").unwrap();
-        assert_eq!(give(&mut h, &from_port_5000), Taken::Done(Some("a".into())));
+        assert_eq!(give(&mut h, &from_port_5000), Taken::Done(Some(Got::Text("a".into()))));
         assert!(!h.busy());
         let mut damaged = ip::udp_packet(PC, ME, b"a").unwrap();
         *damaged.last_mut().unwrap() ^= 1;
@@ -180,6 +236,6 @@ mod tests {
             assert_eq!(give(&mut h, &p), Taken::Done(None));
             assert!(!h.busy());
         }
-        assert_eq!(h.receive(b"LBE12", 0), Taken::Other);
+        assert_eq!(h.receive(b"LBE12", 0, String::new), Taken::Other);
     }
 }

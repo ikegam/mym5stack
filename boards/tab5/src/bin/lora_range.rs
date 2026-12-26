@@ -6,10 +6,11 @@
 //! The picture follows the accelerometer, except in the keyboard.
 //!
 //! With the Tab5 Keyboard, typed messages go home, and to a CSV of their own.
-//! Messages from home are shown with or without it.
+//! They wait on the card until home has them, also over a restart. Messages
+//! from home are shown with or without it.
 //!
 //! On the IP network over LoRa it is 10.220.0.N, N being its address: it answers
-//! pings, and shows text sent to UDP port 5000.
+//! pings and CoAP requests (/msg, /status), and shows text sent to UDP port 5000.
 //!
 //! A button on the screen, or Enter, measures the throughput to home and back.
 
@@ -35,6 +36,7 @@ use esp_idf_svc::sys;
 use m5_common::lora::bench::Bench;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
+use m5_common::lora::e220::coap::{Outbox, Seen};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
 use m5_common::lora::frame::{split_rssi, Decoder, Rx};
 use m5_common::lora::input::{Input, Key};
@@ -42,6 +44,7 @@ use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::net::{Host, Taken};
 use m5_common::lora::range::hex;
 use m5_common::lora::screen::{button_area, draw_input, input_area, Sd, Usb, View};
+use m5_common::lora::store::Store;
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
 use display::{Lcd, Offscreen, HEIGHT};
@@ -98,7 +101,13 @@ fn main() -> anyhow::Result<()> {
     let mut notes = csv.as_ref().map(CsvLog::notes);
     let mut bench_csv = csv.as_ref().map(CsvLog::bench);
 
-    let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() } as u16);
+    let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() });
+    // The messages that wait, and the ids of those received.
+    let mut stores = csv.as_ref().map(|_| ["outbox", "seen"].map(|n| Store::new(Path::new("/sd"), n)));
+    if let Some([outbox, seen]) = &stores {
+        link.chat.restore(outbox.load(Outbox::decode), seen.load(Seen::decode));
+        log::info!("chat: {} messages waiting", link.chat.waiting_count());
+    }
     let mut input = Input::default();
     let mut time = [0u8; 7];
     match unsafe { tab5_rtc_read(time.as_mut_ptr()) } {
@@ -216,6 +225,18 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        let changed = [link.chat.save_outbox(), link.chat.save_seen()];
+        for (store, changed) in stores.iter_mut().flatten().zip(changed) {
+            let saved = match changed {
+                Some(contents) => store.save(contents, now()),
+                None => store.retry(now()),
+            };
+            if let Err(e) = saved {
+                log::error!("sd: messages: {e}");
+                sd = Sd::Failed;
+            }
+        }
+
         for row in std::mem::take(&mut bench.rows) {
             log::info!("bench {}", row.csv());
             if let Some(Err(e)) = bench_csv.as_mut().map(|b| b.push(row.csv())) {
@@ -284,7 +305,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     if let Rx::Raw(raw) = &item {
                         let (data, rssi) = split_rssi(raw);
-                        let taken = host.receive(data, at_ms);
+                        let taken = host.receive(data, at_ms, || link.status_text(at_ms));
                         if taken != Taken::Other {
                             log::info!("rx IP len={} rssi={rssi:?} {taken:?}", data.len());
                         }
@@ -294,8 +315,8 @@ fn main() -> anyhow::Result<()> {
                                 link.ip_begun(at_ms);
                                 continue;
                             }
-                            Taken::Done(text) => {
-                                link.ip_done(text, at_ms);
+                            Taken::Done(got) => {
+                                link.ip_done(got, at_ms);
                                 continue;
                             }
                         }

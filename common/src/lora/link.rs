@@ -9,9 +9,11 @@
 
 use std::collections::VecDeque;
 
-use super::chat::Chat;
+use super::chat::{Chat, Out};
 use super::csv::{Note, Row};
+use super::e220::coap::Post;
 use super::frame::{Kind, Packet, Rx, Text};
+use super::net::{self, Got};
 use super::range::Range;
 
 /// An acknowledgement needs up to 0.5 s (SF9); nothing answers it.
@@ -26,11 +28,6 @@ const ANSWERED_MS: u64 = 100;
 /// A ping due this soon after an IP answer goes out right away. Later, it would
 /// often meet the other side's next packet.
 const EARLY_MS: u64 = 3000;
-/// Pause after the dongle refused a message.
-const REFUSED_MS: u64 = 1000;
-/// Before trying again on a busy channel: at least this, and at most as much
-/// again, so that two senders don't keep colliding.
-const BUSY_MS: u64 = 300;
 /// Home asks its dongle for the status up to 1.3 s after an answer. A long
 /// packet would be lost then.
 const SETTLE_MS: u64 = 1200;
@@ -40,6 +37,8 @@ pub enum Tx {
     Ping(Packet),
     Ack(Packet),
     Text(Text),
+    /// Message ID, and the radio packet.
+    Coap(u16, Vec<u8>),
 }
 
 impl Tx {
@@ -47,6 +46,7 @@ impl Tx {
         match self {
             Tx::Ping(p) | Tx::Ack(p) => p.encode().to_vec(),
             Tx::Text(t) => t.encode(),
+            Tx::Coap(_, packet) => packet.clone(),
         }
     }
 
@@ -56,6 +56,7 @@ impl Tx {
             Tx::Ping(p) => format!("PING seq={}", p.seq),
             Tx::Ack(p) => format!("ACK seq={}", p.seq),
             Tx::Text(t) => format!("TEXT seq={}", t.seq),
+            Tx::Coap(mid, _) => format!("COAP POST mid={mid}"),
         }
     }
 }
@@ -91,20 +92,18 @@ pub struct Link {
     ask: Ask,
     /// When something last came in.
     heard: Option<u64>,
-    /// For random pauses.
-    random: u32,
     /// Messages for the log; the caller takes them out.
     pub notes: Vec<Note>,
 }
 
 impl Link {
-    /// See [`Chat::new`] for `first_seq`.
-    pub fn new(me: u8, home: u8, first_seq: u16) -> Self {
+    /// See [`Chat::new`] for `seed`.
+    pub fn new(me: u8, home: u8, seed: u32) -> Self {
         Self {
             me,
             home,
             range: Range::new(me, home),
-            chat: Chat::new(me, home, first_seq),
+            chat: Chat::new(me, home, seed),
             acks: VecDeque::new(),
             ready: None,
             quiet_until: 0,
@@ -112,15 +111,32 @@ impl Link {
             unsure: None,
             ask: Ask::No,
             heard: None,
-            random: first_seq as u32,
             notes: Vec::new(),
         }
     }
 
-    /// Sends a typed message as soon as possible.
+    /// Sends a typed message as soon as home is in range.
     pub fn say(&mut self, text: String, now: u64) {
         self.note(&text, true, now);
-        self.chat.queue(text);
+        let written = self.unix(now).unwrap_or(0) as u32;
+        self.chat.queue(text, written);
+    }
+
+    /// Unix time in s, if known.
+    fn unix(&self, now: u64) -> Option<u64> {
+        let clock = &self.range.clock;
+        clock.is_set().then(|| clock.unix_ms(now) / 1000)
+    }
+
+    /// For those who ask over the network.
+    pub fn status_text(&self, now: u64) -> String {
+        let rssi = self.range.last.and_then(|r| r.reply).and_then(|r| r.rssi_tab5);
+        format!(
+            "rssi={} waiting={} uptime={}",
+            rssi.map_or("none".into(), |r| r.to_string()),
+            self.chat.waiting_count(),
+            now / 1000
+        )
     }
 
     fn note(&mut self, text: &str, sent: bool, now: u64) {
@@ -133,7 +149,7 @@ impl Link {
     pub fn next(&mut self, now: u64, connected: bool) -> Option<Tx> {
         if !connected {
             self.range.ping(now, false);
-            self.chat.not_sent();
+            self.chat.disconnected();
             self.acks.clear();
             self.ready = None;
             self.unsure = None;
@@ -144,7 +160,7 @@ impl Link {
         if self.waiting(now) || now < self.held_until {
             return None;
         }
-        if self.acks.is_empty() && !self.range.due(now) && (now < ready || !self.chat.due()) {
+        if self.acks.is_empty() && !self.range.due(now) && (now < ready || !self.chat.due(now)) {
             return None;
         }
         if self.unsure.is_some() {
@@ -165,9 +181,12 @@ impl Link {
         if now < ready {
             return None;
         }
-        let text = self.chat.next(now)?;
+        let out = self.chat.next(now)?;
         self.unsure = Some(Unsure::Text);
-        Some(Tx::Text(text))
+        Some(match out {
+            Out::Old(text) => Tx::Text(text),
+            Out::Coap(mid, request) => Tx::Coap(mid, net::request(self.me, self.home, mid as u8, &request)),
+        })
     }
 
     /// Whether an answer, also the dongle's, may still come. Sending would
@@ -182,13 +201,41 @@ impl Link {
         self.held_until = now + MORE_MS;
     }
 
-    /// An IP packet is complete. The text of a message in it is shown.
-    pub fn ip_done(&mut self, text: Option<String>, now: u64) {
+    /// An IP packet is complete. A message in it is shown.
+    pub fn ip_done(&mut self, got: Option<Got>, now: u64) {
         self.heard = Some(now);
         self.held_until = 0;
-        if let Some(text) = text {
-            self.note(&text, false, now);
-            self.chat.show(text);
+        match got {
+            Some(Got::Text(text)) => {
+                self.note(&text, false, now);
+                self.chat.show(text);
+            }
+            Some(Got::Post(from, post)) => {
+                self.coap_from(from, now);
+                self.post(from, &post, now);
+            }
+            Some(Got::Request(from)) => self.coap_from(from, now),
+            Some(Got::Answer(from, data)) if from == self.home => {
+                if self.chat.answer(&data, now).is_some() {
+                    self.chat.heard(now, false);
+                    if self.unsure == Some(Unsure::Text) {
+                        self.unsure = None;
+                    }
+                }
+            }
+            Some(Got::Answer(..)) | None => {}
+        }
+    }
+
+    fn coap_from(&mut self, from: u8, now: u64) {
+        if from == self.home {
+            self.chat.heard(now, false);
+        }
+    }
+
+    fn post(&mut self, from: u8, post: &Post, now: u64) {
+        if self.chat.receive(from, post, self.unix(now)) {
+            self.note(&post.text, false, now);
         }
     }
 
@@ -237,10 +284,8 @@ impl Link {
         match self.unsure.take()? {
             Unsure::Ping => self.range.settle(busy),
             Unsure::Text => {
-                self.chat.settle(busy);
                 if busy {
-                    self.random = self.random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                    self.quiet_until = now + BUSY_MS + (self.random >> 16) as u64 % BUSY_MS;
+                    self.chat.busy(now);
                 }
                 None
             }
@@ -254,10 +299,7 @@ impl Link {
         self.unsure = None;
         match tx {
             Tx::Ping(_) => self.range.not_sent(),
-            Tx::Text(_) => {
-                self.chat.not_sent();
-                self.quiet_until = now + REFUSED_MS;
-            }
+            Tx::Text(_) | Tx::Coap(..) => self.chat.not_sent(now),
             Tx::Ack(_) => {}
         }
     }
@@ -270,9 +312,10 @@ impl Link {
         match &rx {
             Rx::Text(t, rssi) if ours(t.from, t.to) => {
                 let mut line = self.range.log_line(&rx);
-                self.chat.interrupted(now);
+                self.chat.heard(now, true);
+                self.chat.interrupted();
                 self.acks.push_back((t.seq, *rssi));
-                if self.chat.receive(t.seq, &t.text) {
+                if self.chat.receive_old(t.seq, &t.text) {
                     self.note(&t.text, false, now);
                 } else {
                     line += " (repeated)";
@@ -280,6 +323,7 @@ impl Link {
                 (None, line)
             }
             Rx::Packet(p, _) if p.kind == Kind::Ack && ours(p.from, p.to) => {
+                self.chat.heard(now, true);
                 let mut line = self.range.log_line(&rx);
                 if !self.chat.ack(p.seq) {
                     line += " (late or repeated)";
@@ -289,6 +333,9 @@ impl Link {
                 (None, line)
             }
             _ => {
+                if matches!(&rx, Rx::Packet(p, _) if p.kind == Kind::Pong && ours(p.from, p.to)) {
+                    self.chat.heard(now, true);
+                }
                 let (row, line) = self.range.receive(rx, now);
                 if row.is_some() {
                     self.unsure = None;
@@ -332,6 +379,16 @@ mod tests {
         Rx::Packet(p, Some(-80))
     }
 
+    /// Home's answer to a CoAP request, as it comes out of the network code.
+    fn taken(tx: &Tx) -> Option<Got> {
+        let Tx::Coap(mid, _) = tx else { panic!("{tx:?}") };
+        Some(Got::Answer(1, [[0x60, 0x44], mid.to_be_bytes()].concat()))
+    }
+
+    fn is_coap(tx: &Option<Tx>, text: &str) -> bool {
+        matches!(tx, Some(Tx::Coap(_, p)) if p.windows(text.len()).any(|w| w == text.as_bytes()))
+    }
+
     /// Ping 1 is out since 1000.
     fn started() -> Link {
         let mut l = Link::new(3, 1, 500);
@@ -347,16 +404,18 @@ mod tests {
         assert_eq!(next(&mut l, 1100, true), None);
         assert!(l.receive(answer(Kind::Pong, 1), 1500).0.is_some());
         l.say("next".into(), 1500);
-        assert!(matches!(next(&mut l, 4000, true), Some(Tx::Text(t)) if t.seq == 500 && t.text == "hi"));
+        let tx = next(&mut l, 4000, true);
+        assert!(is_coap(&tx, "hi"));
         // The next ping is due at 6000.
         l.timeout(6500);
         assert_eq!(next(&mut l, 6500, true), None);
-        l.receive(answer(Kind::Ack, 500), 6600);
+        l.ip_done(taken(&tx.unwrap()), 6600);
         assert_eq!(l.chat.messages().next().unwrap().state, State::Delivered);
         assert!(matches!(next(&mut l, 6600, true), Some(Tx::Ping(p)) if p.seq == 2));
     }
 
-    /// Nobody answers: whatever is sent, the one before has timed out.
+    /// Home answers one ping and then is gone: whatever is sent, the one before
+    /// has timed out.
     #[test]
     fn one_at_a_time_and_pings_go_on() {
         let mut l = Link::new(3, 1, 0);
@@ -364,6 +423,10 @@ mod tests {
         l.say("b".into(), 0);
         let mut sent: Vec<(u64, Tx)> = Vec::new();
         for now in (0..60_000).step_by(50) {
+            if now == 1500 {
+                l.receive(answer(Kind::Pong, 1), now);
+                sent.clear();
+            }
             l.timeout(now);
             if let Some(tx) = next(&mut l, now, true) {
                 if let Some((at, last)) = sent.last() {
@@ -373,10 +436,10 @@ mod tests {
                 sent.push((now, tx));
             }
         }
-        let texts = sent.iter().filter(|(_, tx)| matches!(tx, Tx::Text(_))).count();
-        assert_eq!(texts, 8);
+        let texts = sent.iter().filter(|(_, tx)| matches!(tx, Tx::Coap(..))).count();
+        assert_eq!(texts, 3);
         assert!(sent.len() - texts >= 11, "{} pings", sent.len() - texts);
-        assert!(l.chat.messages().all(|m| m.state == State::Failed));
+        assert!(l.chat.messages().all(|m| m.state == State::Queued));
     }
 
     #[test]
@@ -393,12 +456,15 @@ mod tests {
         // The confirmation gets time to go out.
         l.say("ok".into(), 3010);
         assert_eq!(next(&mut l, 3599, true), None);
-        assert!(matches!(next(&mut l, 3600, true), Some(Tx::Text(_))));
+        assert!(is_coap(&next(&mut l, 3600, true), "ok"));
         // Home talks instead of confirming: answer it, then try again.
         l.receive(text(10, "hello?"), 4000);
         l.timeout(4000);
         assert!(matches!(next(&mut l, 4000, true), Some(Tx::Ack(_))));
-        assert!(matches!(next(&mut l, 4600, true), Some(Tx::Text(_))));
+        assert_eq!(next(&mut l, 4600, true), None);
+        assert!(l.receive(answer(Kind::Pong, 9), 4700).0.is_none());
+        let again = (4700..10_000).find_map(|now| next(&mut l, now, true));
+        assert!(matches!(again, Some(Tx::Ping(_)))); // due at 6000
     }
 
     #[test]
@@ -416,12 +482,12 @@ mod tests {
         let mut l = started();
         l.receive(answer(Kind::Pong, 1), 1500);
         l.say("hi".into(), 1500);
-        assert!(matches!(next(&mut l, 1500, true), Some(Tx::Text(_))));
+        assert!(is_coap(&next(&mut l, 1500, true), "hi"));
         assert_eq!(next(&mut l, 1600, false), None);
         assert_eq!(l.chat.messages().next().unwrap().state, State::Queued);
         assert_eq!(next(&mut l, 9000, true), None);
-        assert!(matches!(next(&mut l, 10_000, true), Some(Tx::Ping(_))));
-        l.timeout(12_000);
+        assert!(matches!(next(&mut l, 10_000, true), Some(Tx::Ping(p)) if p.seq == 2));
+        l.receive(answer(Kind::Pong, 2), 11_000);
         let tx = next(&mut l, 12_000, true).unwrap();
         l.not_sent(&tx, 12_000);
         assert_eq!(next(&mut l, 12_999, true), None);
@@ -453,15 +519,32 @@ mod tests {
         let mut l = started();
         l.receive(answer(Kind::Pong, 1), 1500);
         l.say("hi".into(), 1500);
-        assert!(matches!(l.next(1500, true), Some(Tx::Text(_))));
+        let first = l.next(1500, true);
+        assert!(is_coap(&first, "hi"));
         l.timeout(4500);
-        assert_eq!((l.next(4500, true), l.wants_status()), (None, true));
-        assert_eq!(l.status(Some(true), 4510), None);
-        assert_eq!(l.next(4809, true), None);
-        assert!(matches!(l.next(5110, true), Some(Tx::Text(t)) if t.seq == 500));
+        // Asked when the message or the ping at 6000 is due.
+        let at = (4500..=6000).find(|&t| l.next(t, true).is_none() && l.wants_status()).unwrap();
+        assert_eq!(l.status(Some(true), at), None);
+        assert_eq!(l.next(at + 299, true).filter(|t| is_coap(&Some(t.clone()), "")), None);
+        l.receive(answer(Kind::Pong, 2), at + 400);
+        assert_eq!(l.next(at + 600, true).or_else(|| next(&mut l, at + 600, true)), first);
         // An answer makes the question unnecessary.
-        l.receive(answer(Kind::Ack, 500), 6000);
-        assert!(matches!(l.next(6000, true), Some(Tx::Ping(_))));
+        l.ip_done(taken(&first.unwrap()), 10_990);
+        assert!(matches!(l.next(11_000, true), Some(Tx::Ping(_))));
+    }
+
+    #[test]
+    fn coap_messages_are_shown_and_noted_once() {
+        let mut l = started();
+        let post = Post { id: Some(5), written: 1_798_250_400, text: "later".into() };
+        l.receive(answer(Kind::Pong, 1), 1500);
+        l.ip_done(Some(Got::Post(1, post.clone())), 2000);
+        l.ip_done(Some(Got::Post(1, post.clone())), 9000);
+        l.ip_done(Some(Got::Post(2, post)), 9000); // another station's number
+        let shown: Vec<_> = l.chat.messages().map(|m| m.text.clone()).collect();
+        assert_eq!(shown, ["(11:00) later", "(11:00) later"]);
+        assert_eq!((l.notes.len(), l.notes[0].text.as_str()), (2, "later"));
+        assert_eq!(l.status_text(9999), "rssi=-80 waiting=0 uptime=9");
     }
 
     #[test]
@@ -471,7 +554,7 @@ mod tests {
         l.ip_begun(900);
         assert_eq!(next(&mut l, 1000, true), None);
         assert!(!l.waiting(1000)); // so an answer may go out
-        l.ip_done(Some("from a program".into()), 1100);
+        l.ip_done(Some(Got::Text("from a program".into())), 1100);
         assert_eq!(l.chat.messages().next().unwrap().state, State::Received);
         assert_eq!((l.notes.len(), l.notes[0].sent), (1, false));
         l.ip_sent(1200, 800);

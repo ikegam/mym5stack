@@ -117,6 +117,10 @@ separate program on a PC). The screen shows a huge OK or LOST (no answer in
 2 s), the RSSI at both ends, the deliveries out of the last 20 pings, losses in
 a row, and the microSD and clock state. No WiFi.
 
+Typed messages go home by CoAP and wait on the card (`outbox.txt`, up to 32)
+until home has them, also over a restart. On the IP network over LoRa, the Tab5
+is `coap://10.220.0.3` with `/msg` (POST text) and `/status`.
+
 ```sh
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 ```

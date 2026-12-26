@@ -224,6 +224,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "coap-lite"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87d56a0c1bcd331e7758fd3dd95ed7dd87d118a3b7dc57d60332e17bc97c3f91"
+dependencies = [
+ "coap-message 0.2.3",
+ "coap-message 0.3.7",
+]
+
+[[package]]
+name = "coap-message"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cc888e15f6be910b58fda4f056f673f58fb9348ea45da014283a14e6d2b58ec"
+
+[[package]]
+name = "coap-message"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5716ce4b1742dcb19c3a0afa4837a7052b4a7f13a2bd71cd28a05e90877377d4"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "compile-fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,7 +389,10 @@ dependencies = [
 [[package]]
 name = "e220"
 version = "0.1.0"
-source = "git+https://github.com/ikegam/lora-e220.git?rev=172ce275b0289234c0877c2fb9574a0f9940c7a3#172ce275b0289234c0877c2fb9574a0f9940c7a3"
+source = "git+https://github.com/ikegam/lora-e220.git?rev=22f0059f0d12e8d5922a1b7d9189be95d2a3d64c#22f0059f0d12e8d5922a1b7d9189be95d2a3d64c"
+dependencies = [
+ "coap-lite",
+]
 
 [[package]]
 name = "either"

@@ -1,7 +1,7 @@
 //! LoRa range test over E220-900T22S USB dongles: the packets, picking them
 //! out of the serial byte stream, the state of a run, its clock, CSV logs and
-//! screen, text messages typed on the Tab5 Keyboard, a throughput test, and answers
-//! to IP packets.
+//! screen, text messages typed on the Tab5 Keyboard and kept until delivered, a
+//! throughput test, and answers to IP packets.
 //!
 //! The wire and CSV formats are written up in Japanese in the parent
 //! project's `docs/protocol.md` and `docs/log-format.md`; keep them in step.
@@ -16,6 +16,7 @@ pub mod net;
 pub mod range;
 pub mod romaji;
 pub mod screen;
+pub mod store;
 
 /// The modem driver, which also has the packets.
 pub use ::e220;
