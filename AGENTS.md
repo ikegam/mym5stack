@@ -126,6 +126,34 @@ save you (and your user's tokens) from re-discovering it.
 - `UartRxDriver::read` waits for the whole buffer or the timeout; read one
   byte with `BLOCK`, then the rest with `NON_BLOCK`, for low latency.
 
+## USB-A host and LoRa dongle (lora_range app)
+
+Only built and host-tested so far. Everything here is from reading the
+schematic notes and driver sources; **nothing is confirmed on hardware**.
+
+- USB-A is the P4's high-speed OTG controller, the default of
+  `usb_host_install`. USB-C is the separate USB Serial/JTAG, so logs should
+  keep working, but another developer reported that an open monitor sometimes
+  stopped USB-A from detecting devices. If nothing is detected, try without it.
+- USB-A 5 V is IO expander 0x44 pin P3 (`tab5_usb5v_power`, changes only that
+  bit). The first `tab5_wifi_power` call resets the chip and drops the 5 V:
+  bring WiFi up before `lora_serial_start`.
+- CH340: `espressif/usb_host_ch34x_vcp` 2.2.1 on `usb_host_cdc_acm` 2.5.0, C
+  API, with IDF's built-in `usb`. Don't add `espressif/usb` 1.5+: it needs IDF
+  5.5.3.
+- `usb_host_cdc_acm` does not restart its receive transfer after an error; the
+  port just goes silent. `tab5_lora_serial.c` closes and reopens on
+  `CDC_ACM_HOST_ERROR` as well as on unplugging.
+- The driver wraps some calls during open in `ESP_ERROR_CHECK`, so unplugging
+  at exactly that moment may reboot the board.
+- The E220 outputs payload + RSSI with no framing. A 50 ms pause ends a packet;
+  within one, `lora::frame::Decoder` searches for magic + CRC.
+- Adding a managed component makes the resolver bump unrelated ones in
+  `components_esp32p4.lock` (it moved `eppp_link`). Diff the file and put the
+  old version and hash back; the next build keeps them.
+- Integer overflow in a `const fn` wraps silently in release builds; it is not
+  a compile error. Check ranges with `assert!`.
+
 ## Japanese text and the LLM
 
 - Japanese text: `u8g2-fonts` `u8g2_font_b16_t_japanese3` scaled 2x.

@@ -109,6 +109,30 @@ make fwup BOARD=paper APP=sketch
   preview both screens with
   `cd common && cargo run --example sketch_preview -- tab5.ppm paper.pgm`.
 
+## LoRa range test (Tab5, USB-A dongle)
+
+**Not run on hardware yet**: it builds, and the packet code passes its host
+tests, but no Tab5 has been connected to a dongle with it.
+
+Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
+port. The screen shows the USB state, the packets received, the last RSSI and
+the last payload in text and hex; the log has the same. Every 5 s it pings the
+dongle at home and counts the answers. No WiFi, no SD card.
+
+```sh
+make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
+```
+
+- `LORA_SELF` is the address of the dongle in the Tab5, `LORA_HOME` the one at
+  home (0 to 255; also read from `.env`; default 3 and 1).
+- The dongle must already be set to 115200 8N1, fixed addressing and RSSI byte
+  on, channel 0, with both DIP switches ON (normal mode).
+- Plug it straight in; a hub won't work. USB-C stays free for flashing and logs.
+- Any packet is shown, not just this app's. The 16-byte ping/pong format is
+  described in `common/src/lora/frame.rs`.
+- Preview the screen with
+  `cd common && cargo run --example lora_preview -- out.ppm [empty|other|data|pong]`.
+
 ## News reader (M5Paper) — SparseXML from Rust
 
 Shows the headlines of an RSS feed
