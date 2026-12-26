@@ -12,9 +12,9 @@ u8g2-fonts = "0.8"
 sparsexml = { path = "../sparsexml", optional = true }
 qrcodegen = { version = "1.8", optional = true }
 
-# LoRa modem driver, shared with Linux. To be pinned with `rev` once the crate
-# is published there; until then, use a local copy (see the README).
-e220 = { git = "https://github.com/ikegam/lora-e220.git", default-features = false }
+# LoRa modem driver, shared with Linux (e220/ in the lora-e220 repository).
+# After a change there, push it and update `rev`.
+e220 = { git = "https://github.com/ikegam/lora-e220.git", rev = "ea3233e670b20c1e8391cd441785f4e88f402fca", default-features = false }
 
 [features]
 # RSS reader (M5Paper news app); compiles the SparseXML C sources

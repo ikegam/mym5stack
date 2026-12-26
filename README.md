@@ -121,6 +121,8 @@ a row, and the microSD and clock state. No WiFi.
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 ```
 
+- `make fwup APP=sd_dump` prints the card's CSV files over USB, to read the log
+  without taking the card out. Flash `lora_range` again afterwards.
 - The modem driver is the `e220` crate from
   [lora-e220](https://github.com/ikegam/lora-e220), which also runs on Linux.
   To build with a local copy, run this and don't commit what it changes:

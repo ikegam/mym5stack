@@ -362,6 +362,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "e220"
+version = "0.1.0"
+source = "git+https://github.com/ikegam/lora-e220.git?rev=ea3233e670b20c1e8391cd441785f4e88f402fca#ea3233e670b20c1e8391cd441785f4e88f402fca"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -929,6 +934,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 name = "m5-common"
 version = "0.1.0"
 dependencies = [
+ "e220",
  "embedded-graphics",
  "log",
  "qrcodegen",
