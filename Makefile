@@ -9,6 +9,8 @@
 # WIFI_SSID / WIFI_PASS etc. (see .env.example)
 -include .env
 export WIFI_SSID WIFI_PASS
+# E220 addresses for APP=lora_range: this dongle's own, and the one at home
+export LORA_SELF LORA_HOME
 
 # espup / espflash / ldproxy live here after `make setup`
 export PATH := $(HOME)/.cargo/bin:$(PATH)
@@ -21,7 +23,7 @@ PROFILE ?= release
 PORT    ?=
 BAUD    ?=
 MONITOR ?= 1
-# Which binary to build: empty = the board's main app, or a src/bin/ name (sketch, news)
+# Which binary to build: empty = the board's main app, or a src/bin/ name (sketch, news, lora_range)
 APP     ?=
 
 ifeq ($(BOARD),tab5)
@@ -62,7 +64,7 @@ FLASH_OPTS = --chip $(CHIP) --partition-table $(PARTITIONS) --flash-size $(FLASH
         fwup-tab5 fwup-paper build-tab5 build-paper build-all
 
 help:
-	@echo "Usage: make <target> [BOARD=tab5|paper] [APP=sketch|news] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
+	@echo "Usage: make <target> [BOARD=tab5|paper] [APP=sketch|news|lora_range] [PORT=/dev/ttyACM0] [PROFILE=release|debug]"
 	@echo ""
 	@echo "  setup        install espup/espflash/ldproxy and Rust toolchains (once)"
 	@echo "  build        build firmware for BOARD"

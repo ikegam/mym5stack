@@ -38,8 +38,12 @@ esp_err_t tab5_touch_init(void);
 /* Current touch point, if the screen is being touched. */
 bool tab5_touch_read(uint16_t *x, uint16_t *y);
 
-/* Powers the ESP32-C6 WiFi co-processor (IO expander 2, pin 0). */
+/* Powers the ESP32-C6 WiFi co-processor (IO expander 2, pin 0). The first
+ * call resets that expander, which interrupts tab5_usb5v_power()'s 5 V. */
 esp_err_t tab5_wifi_power(bool on);
+
+/* 5 V on the USB-A port (IO expander 2, pin 3). */
+esp_err_t tab5_usb5v_power(bool on);
 
 /* 5 V on Port A and the expansion connectors (IO expander 1, pin 2). */
 esp_err_t tab5_ext5v_power(bool on);

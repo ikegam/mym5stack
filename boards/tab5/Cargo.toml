@@ -13,6 +13,11 @@ harness = false # no test harness on target
 name = "sketch"
 harness = false
 
+# LoRa range test with an E220 dongle on the USB-A port: `make fwup APP=lora_range`
+[[bin]]
+name = "lora_range"
+harness = false
+
 [profile.release]
 opt-level = "s"
 
@@ -38,6 +43,10 @@ embuild = "0.33"
 # MIPI-DSI panel bring-up in C (panel drivers come from the IDF component registry)
 [[package.metadata.esp-idf-sys.extra_components]]
 component_dirs = ["components/tab5_display"]
+
+# CH340 serial dongle on the USB-A port (USB host)
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/tab5_lora_serial"]
 
 # WiFi through the ESP32-C6 over SDIO. esp_hosted 1.x (what M5Stack's Tab5
 # demo uses) doesn't build against IDF 5.5's WiFi types, so this is the 2.0

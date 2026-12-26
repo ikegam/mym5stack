@@ -283,21 +283,33 @@ bool tab5_touch_read(uint16_t *x, uint16_t *y)
     return true;
 }
 
-/* IO expander 2 (0x44) as M5Stack's Tab5 firmware sets it up: after reset
- * every output is high-impedance, so the generic driver's level writes
- * never reach WLAN_PWR_EN. Outputs: P0 WLAN_PWR_EN, P3 USB5V_EN. */
-esp_err_t tab5_wifi_power(bool on)
+/* IO expander 2 (0x44). Its registers are left alone here. */
+static esp_err_t expander2(i2c_master_dev_handle_t *dev)
 {
-    void *bus;
-    ESP_RETURN_ON_ERROR(tab5_i2c_bus(&bus), TAG, "i2c");
     static i2c_master_dev_handle_t exp2;
     if (!exp2) {
+        void *bus;
+        ESP_RETURN_ON_ERROR(tab5_i2c_bus(&bus), TAG, "i2c");
         const i2c_device_config_t cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = 0x44,
             .scl_speed_hz = 400000,
         };
         ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(i2c_bus, &cfg, &exp2), TAG, "io expander 2");
+    }
+    *dev = exp2;
+    return ESP_OK;
+}
+
+/* IO expander 2 as M5Stack's Tab5 firmware sets it up: after reset
+ * every output is high-impedance, so the generic driver's level writes
+ * never reach WLAN_PWR_EN. Outputs: P0 WLAN_PWR_EN, P3 USB5V_EN. */
+esp_err_t tab5_wifi_power(bool on)
+{
+    i2c_master_dev_handle_t exp2;
+    ESP_RETURN_ON_ERROR(expander2(&exp2), TAG, "io expander 2");
+    static bool initialized;
+    if (!initialized) {
         const uint8_t init[][2] = {
             {0x01, 0xFF},       /* chip reset */
             {0x03, 0b10111001}, /* direction, 1 = output */
@@ -308,6 +320,7 @@ esp_err_t tab5_wifi_power(bool on)
         for (size_t i = 0; i < sizeof(init) / sizeof(init[0]); i++) {
             ESP_RETURN_ON_ERROR(i2c_master_transmit(exp2, init[i], 2, 50), TAG, "io expander 2 init");
         }
+        initialized = true;
     }
     const uint8_t out[2] = {0x05, on ? 0b00001001 : 0b00001000};
     ESP_RETURN_ON_ERROR(i2c_master_transmit(exp2, out, 2, 50), TAG, "io expander 2 out");
@@ -316,6 +329,29 @@ esp_err_t tab5_wifi_power(bool on)
         i2c_master_transmit_receive(exp2, &regs[i], 1, &val[i], 1, 50);
     }
     ESP_LOGI(TAG, "expander2: dir=%02x out=%02x hiz=%02x in=%02x", val[0], val[1], val[2], val[3]);
+    return ESP_OK;
+}
+
+/* Changes only P3's bit in each register, so the WiFi, charging and
+ * power-off pins on the same chip keep their state. */
+esp_err_t tab5_usb5v_power(bool on)
+{
+    i2c_master_dev_handle_t exp2;
+    ESP_RETURN_ON_ERROR(expander2(&exp2), TAG, "io expander 2");
+    const uint8_t p3 = 1 << 3;
+    /* The level comes first, so the pin starts driving with the right one. */
+    const struct { uint8_t reg; bool set; } steps[] = {
+        {0x05, on},    /* output level */
+        {0x07, false}, /* not high-impedance */
+        {0x03, true},  /* output */
+    };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        uint8_t val;
+        ESP_RETURN_ON_ERROR(i2c_master_transmit_receive(exp2, &steps[i].reg, 1, &val, 1, 50), TAG, "usb 5v read");
+        const uint8_t out[2] = {steps[i].reg, steps[i].set ? val | p3 : val & ~p3};
+        ESP_RETURN_ON_ERROR(i2c_master_transmit(exp2, out, 2, 50), TAG, "usb 5v write");
+    }
+    ESP_LOGI(TAG, "USB-A 5V %s", on ? "on" : "off");
     return ESP_OK;
 }
 
