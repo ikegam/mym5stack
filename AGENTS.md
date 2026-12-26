@@ -159,6 +159,12 @@ and driver sources.
   within one, `lora::frame::Decoder` searches for magic + CRC.
 - A thread receives and notes the time, so drawing and SD writes in the main
   loop don't lengthen the measured round trip.
+- `lora::link::Link` decides everything that is sent: one packet at a time,
+  none while an answer may come. Don't write to the dongle around it.
+- Typing redraws only the input line (`draw_input`, `Lcd::blit_area`); a full
+  redraw per key would copy the whole frame buffer.
+- Keyboard keys in the LoRa app: Esc, Tab and Backspace are assumed to arrive
+  as 0x1b, 0x09 and 0x08 or 0x7f; the log shows every event's bytes.
 - RTC: RX8130 at 0x32 on the internal bus (`tab5_rtc.c`). It holds UTC and a
   mark in the chip's RAM, because M5Stack's demo writes the month as 0 to 11.
   Backup charging is off until bits 4 and 5 of register 0x1F are set.

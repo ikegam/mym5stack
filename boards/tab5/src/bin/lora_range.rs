@@ -4,6 +4,9 @@
 //! are in `m5_common::lora`. No WiFi.
 //!
 //! The picture follows the accelerometer, except in the keyboard.
+//!
+//! With the Tab5 Keyboard, typed messages go home, and to a CSV of their own.
+//! Messages from home are shown with or without it.
 
 #[allow(dead_code)]
 #[path = "../display.rs"]
@@ -19,14 +22,17 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use embedded_graphics::geometry::OriginDimensions;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220;
 use m5_common::lora::frame::{Decoder, Rx};
-use m5_common::lora::range::{hex, Range};
-use m5_common::lora::screen::{Sd, Usb, View};
+use m5_common::lora::input::{Input, Key};
+use m5_common::lora::link::Link;
+use m5_common::lora::range::hex;
+use m5_common::lora::screen::{draw_input, input_area, Sd, Usb, View};
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
 use display::{Lcd, Offscreen, HEIGHT};
@@ -77,14 +83,17 @@ fn main() -> anyhow::Result<()> {
         None => Sd::Missing,
     };
 
-    let mut range = Range::new(SELF, HOME);
+    let mut notes = csv.as_ref().map(CsvLog::notes);
+
+    let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() } as u16);
+    let mut input = Input::default();
     let mut time = [0u8; 7];
     match unsafe { tab5_rtc_read(time.as_mut_ptr()) } {
         sys::ESP_OK => {
             let unix = from_rtc(time);
             log::info!("rtc: {unix:?}");
             if let Some(unix) = unix {
-                range.clock.set_from_rtc(unix, now());
+                link.range.clock.set_from_rtc(unix, now());
             }
         }
         e => log::info!("rtc: no usable time ({e:#x})"),
@@ -104,6 +113,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut decoder = Decoder::default();
     let mut shown: Option<(View, Turn)> = None;
+    let mut shown_input = Input::default();
     let mut last_usb = None;
     loop {
         let usb = serial.as_ref().map_or(Usb::Failed, |s| usb_state(s.state()));
@@ -121,22 +131,45 @@ fn main() -> anyhow::Result<()> {
                 log::info!("turn: {was:?} -> {:?}, acceleration {xyz:?}", auto_turn.turn());
             }
         }
-        // Nothing uses the keys yet; reading them notices an unplugged keyboard.
-        keyboard.poll(now());
+        for key in keyboard.poll(now()).iter().flat_map(|event| Key::parse(event)) {
+            if let Some(text) = input.key(key) {
+                link.say(text, now());
+            }
+        }
 
-        let view = (View::new(usb, sd, &range, now()), auto_turn.turn());
+        let view = (View::new(usb, sd, &link, &input, now()), auto_turn.turn());
         if shown.as_ref() != Some(&view) {
-            view.0.draw(&mut Turned(&mut canvas, view.1));
+            let mut turned = Turned(&mut canvas, view.1);
+            view.0.draw(&mut turned);
+            if input.is_open() {
+                draw_input(&mut turned, &input);
+            }
             lcd.blit(&canvas);
             if shown.is_none() {
                 lcd.brightness(100)?;
             }
             shown = Some(view);
+            shown_input = input.clone();
+        } else if input.is_open() && input != shown_input {
+            // Typing redraws only its own line.
+            let mut turned = Turned(&mut canvas, view.1);
+            draw_input(&mut turned, &input);
+            let area = view.1.area_to_panel(&input_area(turned.size()), lcd.size());
+            lcd.blit_area(&canvas, &area);
+            shown_input = input.clone();
         }
-        if let Some(unix) = range.clock.save_due(now()) {
+        if let Some(unix) = link.range.clock.save_due(now()) {
             match sys::esp!(unsafe { tab5_rtc_write(to_rtc(unix).as_ptr()) }) {
                 Ok(()) => log::info!("rtc: set to {unix}"),
                 Err(e) => log::warn!("rtc: {e}"),
+            }
+        }
+
+        for note in std::mem::take(&mut link.notes) {
+            log::info!("note {}", note.csv());
+            if let Some(Err(e)) = notes.as_mut().map(|n| n.push(note.csv())) {
+                log::error!("sd: notes: {e}");
+                sd = Sd::Failed;
             }
         }
 
@@ -144,12 +177,13 @@ fn main() -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(LOOP_MS));
             continue;
         };
-        if let Some(ping) = range.ping(now(), usb == Usb::Connected) {
-            match serial.write(&e220::fixed(HOME as u16, CHANNEL, &ping.encode()), WRITE_MS) {
-                Ok(()) => log::info!("tx PING seq={} hex={}", ping.seq, hex(&ping.encode())),
+        if let Some(tx) = link.next(now(), usb == Usb::Connected) {
+            let packet = tx.encode();
+            match serial.write(&e220::fixed(HOME as u16, CHANNEL, &packet), WRITE_MS) {
+                Ok(()) => log::info!("tx {} hex={}", tx.name(), hex(&packet)),
                 Err(e) => {
-                    log::warn!("tx PING seq={}: {e}", ping.seq);
-                    range.not_sent();
+                    log::warn!("tx {}: {e}", tx.name());
+                    link.not_sent(&tx, now());
                 }
             }
         }
@@ -160,7 +194,7 @@ fn main() -> anyhow::Result<()> {
         let mut next = received.recv_timeout(Duration::from_millis(LOOP_MS)).ok();
         while let Some((at, bytes)) = next {
             let out = |rx: Rx| {
-                let (answered, line) = range.receive(rx, at);
+                let (answered, line) = link.receive(rx, at);
                 log::info!("{line}");
                 rows.extend(answered);
             };
@@ -171,7 +205,7 @@ fn main() -> anyhow::Result<()> {
             }
             next = received.try_recv().ok();
         }
-        rows.extend(range.timeout(checked));
+        rows.extend(link.timeout(checked));
         for row in rows {
             log::info!("csv {}", row.csv());
             if let Some(csv) = &mut csv {
@@ -182,6 +216,11 @@ fn main() -> anyhow::Result<()> {
                         Sd::Failed
                     }
                 };
+            }
+            // Messages that couldn't be written get another chance.
+            if let Some(Err(e)) = notes.as_mut().map(CsvLog::flush) {
+                log::error!("sd: notes: {e}");
+                sd = Sd::Failed;
             }
         }
     }

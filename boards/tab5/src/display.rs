@@ -161,6 +161,19 @@ impl Lcd {
         }
     }
 
+    /// Copies only area `r` of a full-screen buffer into place and shows it.
+    #[allow(dead_code)]
+    pub fn blit_area(&mut self, off: &Offscreen, r: &Rectangle) {
+        let r = r.intersection(&self.bounding_box());
+        for y in r.rows() {
+            let from = ((y - off.y0) as u32 * WIDTH) as usize + r.top_left.x as usize;
+            let to = (y as u32 * WIDTH) as usize + r.top_left.x as usize;
+            let w = r.size.width as usize;
+            self.fb[to..to + w].copy_from_slice(&off.buf[from..from + w]);
+        }
+        self.flush_rows(r.top_left.y, r.top_left.y + r.size.height as i32);
+    }
+
     /// Copies an off-screen buffer into place and shows it.
     pub fn blit(&mut self, off: &Offscreen) {
         let start = (off.y0 as u32 * WIDTH) as usize;

@@ -137,9 +137,15 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   stays as it is while the Tab5 lies flat. In the Tab5 Keyboard it is always
   the keyboard's landscape.
 - Packets from other programs are shown at the bottom, with their RSSI. The
-  16-byte ping/pong format is described in `common/src/lora/frame.rs`.
+  packet formats are described in `common/src/lora/frame.rs`.
+- Text messages (not run on hardware yet): with the Tab5 Keyboard attached,
+  just type. Enter sends the line home, Backspace edits, Esc cancels, Tab
+  switches between ASCII and romaji-to-hiragana. Up to 120 bytes (40 kana),
+  sent up to 4 times until home confirms: 送信中, then 届いた or 失敗.
+  Messages from home appear with or without the keyboard. Every message is
+  also a row in `notes-NNNN.csv` on the card, delivered or not.
 - Preview the screen with
-  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost] [portrait]`.
+  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost] [portrait] [chat] [input]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 
