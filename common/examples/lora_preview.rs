@@ -1,13 +1,13 @@
 //! Render the Tab5 LoRa range test screen to a PPM:
 //!
-//!   lora_preview out.ppm [empty|other|data|pong]
+//!   lora_preview out.ppm [empty|data|ok|lost]
 use std::convert::Infallible;
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use m5_common::lora::frame::{Kind, Packet, Rx};
 use m5_common::lora::range::Range;
-use m5_common::lora::screen::{Usb, View, HEIGHT, WIDTH};
+use m5_common::lora::screen::{Sd, Usb, View, HEIGHT, WIDTH};
 
 struct Fb(Vec<Rgb565>);
 
@@ -34,25 +34,31 @@ impl DrawTarget for Fb {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let out = args.first().map_or("lora_preview.ppm", String::as_str);
+    let state = args.get(1).map_or("ok", String::as_str);
     let mut range = Range::new(3, 1);
-    let usb = match args.get(1).map_or("pong", String::as_str) {
-        "empty" => Usb::Empty,
-        "other" => Usb::Other { vid: 0x0403, pid: 0x6001 },
+    let (mut usb, mut sd) = (Usb::Connected, Sd::Logging { rows: 20 });
+    match state {
+        "empty" => (usb, sd) = (Usb::Empty, Sd::Missing),
         "data" => {
             range.receive(Rx::Raw(b"HELLO from home\xC7".to_vec()), 0);
-            Usb::Connected
         }
         _ => {
-            range.sent = 13;
-            let p = Packet { kind: Kind::Pong, from: 1, to: 3, seq: 12, unix: 1_798_254_000, home_rssi: Some(-93), home_count: 11 };
-            for _ in 0..11 {
-                range.receive(Rx::Packet(p, Some(-101)), 0);
+            range.ping(0, true);
+            for i in 0..20u64 {
+                let now = 1000 + i * 5000;
+                let seq = range.ping(now, true).unwrap().seq;
+                if i == 4 || (state == "lost" && i > 16) {
+                    range.timeout(now + 2000);
+                    continue;
+                }
+                let unix = 1_798_254_000 + i as u32 * 5;
+                let p = Packet { kind: Kind::Pong, from: 1, to: 3, seq, unix, home_rssi: Some(-93), home_count: seq };
+                range.receive(Rx::Packet(p, Some(-101)), now + 480);
             }
-            Usb::Connected
         }
-    };
+    }
     let mut fb = Fb(vec![Rgb565::BLACK; (WIDTH * HEIGHT) as usize]);
-    View::new(usb, &range, 3000).draw(&mut fb);
+    View::new(usb, sd, &range, 100_000).draw(&mut fb);
 
     let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
     for c in &fb.0 {

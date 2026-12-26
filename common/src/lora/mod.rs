@@ -1,9 +1,12 @@
 //! LoRa range test over E220-900T22S USB dongles: the packets, picking them
-//! out of the serial byte stream, the state of a run, and its screen.
+//! out of the serial byte stream, the state of a run, its clock, CSV log and
+//! screen.
 //!
-//! The wire format is written up in Japanese in the parent project's
-//! `docs/protocol.md`; keep both in step.
+//! The wire and CSV formats are written up in Japanese in the parent
+//! project's `docs/protocol.md` and `docs/log-format.md`; keep them in step.
 
+pub mod clock;
+pub mod csv;
 pub mod e220;
 pub mod frame;
 pub mod range;

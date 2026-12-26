@@ -7,8 +7,7 @@ use embedded_graphics::primitives::Rectangle;
 use u8g2_fonts::types::{FontColor, VerticalPosition};
 use u8g2_fonts::{fonts, FontRenderer};
 
-use super::frame::Kind;
-use super::range::{hex, Range};
+use super::range::{hex, Range, RECENT};
 
 pub const WIDTH: i32 = 720;
 pub const HEIGHT: i32 = 1280;
@@ -17,14 +16,11 @@ const MARGIN: i32 = 28;
 /// Width of an ASCII character of the 16 px font; kanji are twice as wide.
 const CELL: i32 = 8;
 const RIGHT: i32 = WIDTH / 2 + MARGIN;
-const MAX_HEX_LINES: usize = 10;
 
 const BG: Rgb565 = Rgb565::WHITE;
 const INK: Rgb565 = Rgb565::BLACK;
-const DIM: Rgb565 = Rgb565::new(12, 24, 12);
-const GOOD: Rgb565 = Rgb565::new(0, 32, 6);
-const WAIT: Rgb565 = Rgb565::new(24, 26, 0);
-const BAD: Rgb565 = Rgb565::new(24, 0, 0);
+const GOOD: Rgb565 = Rgb565::new(0, 28, 4);
+const BAD: Rgb565 = Rgb565::new(22, 0, 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usb {
@@ -38,96 +34,128 @@ pub enum Usb {
     Connected,
 }
 
-impl Usb {
-    fn label(&self) -> (String, Rgb565) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sd {
+    /// No card, or not a usable one.
+    Missing,
+    /// The last write failed.
+    Failed,
+    Logging { rows: u32 },
+}
+
+impl Sd {
+    fn label(&self) -> (String, bool) {
         match self {
-            Usb::Failed => ("USB: 起動できません".into(), BAD),
-            Usb::Empty => ("USB: 未接続".into(), WAIT),
-            Usb::Opening => ("USB: 準備中".into(), WAIT),
-            Usb::Other { vid, pid } => (format!("USB: 別の機器 {vid:04x}:{pid:04x}"), BAD),
-            Usb::Connected => ("USB: 接続中".into(), GOOD),
+            Sd::Missing => ("SDなし 記録していません".into(), false),
+            Sd::Failed => ("SD書き込みエラー".into(), false),
+            Sd::Logging { rows } => (format!("SD 記録中 {rows}行"), true),
         }
     }
 }
 
-/// Everything shown, as text; redraw when it changes.
+/// Everything shown; redraw when it changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
-    usb: Usb,
-    received: String,
-    rssi: String,
-    pings: String,
-    title: String,
-    detail: String,
-    text: String,
-    hex: String,
+    /// The big word, its size and its background.
+    head: (String, i32, Rgb565),
+    under: String,
+    tab5: String,
+    home: String,
+    rate: String,
+    lost: String,
+    sd: Sd,
+    clock: (String, bool),
+    other: Option<(String, String)>,
 }
 
 impl View {
-    pub fn new(usb: Usb, r: &Range, now: u64) -> Self {
-        let pings = format!("PING送信 {}  PONG受信 {}", r.sent, r.pongs);
-        let received = r.received.to_string();
-        let Some(l) = &r.last else {
-            let none = String::new;
-            let title = "まだ受信していません".into();
-            return Self { usb, received, rssi: "--".into(), pings, title, detail: none(), text: none(), hex: none() };
+    pub fn new(usb: Usb, sd: Sd, r: &Range, now: u64) -> Self {
+        let reply = r.last.and_then(|l| l.reply);
+        let head = match (usb, r.last) {
+            (Usb::Failed, _) => ("USB起動失敗".into(), 7, BAD),
+            (Usb::Empty, _) => ("USB未接続".into(), 7, BAD),
+            (Usb::Opening, _) => ("USB準備中".into(), 7, INK),
+            (Usb::Other { .. }, _) => ("別のUSB機器".into(), 7, BAD),
+            (Usb::Connected, None) => ("待機中".into(), 10, INK),
+            (Usb::Connected, Some(_)) if reply.is_some() => ("OK".into(), 18, GOOD),
+            (Usb::Connected, Some(_)) => ("LOST".into(), 18, BAD),
         };
-        let name = match l.packet {
-            Some(p) if p.kind == Kind::Pong => format!("PONG {}", p.seq),
-            Some(p) => format!("PING {}", p.seq),
-            None => format!("データ {}バイト", l.payload.len()),
+        let under = match (usb, r.last) {
+            (Usb::Other { vid, pid }, _) => format!("{vid:04x}:{pid:04x}"),
+            (Usb::Connected, Some(l)) => {
+                format!("PING {}{}", l.seq, reply.map_or(String::new(), |p| format!("  往復 {} ms", p.rtt_ms)))
+            }
+            (Usb::Connected, None) => "最初のPINGを送ります".into(),
+            _ => "ドングルを確認".into(),
         };
-        let home = l.packet.filter(|p| p.kind == Kind::Pong).and_then(|p| p.home_rssi);
+        let dbm = |v: Option<i16>| v.map_or("--".into(), |v| v.to_string());
+        let (ok, total) = r.delivery();
+        // Japan time; minutes are enough to compare with a watch.
+        let minutes = r.clock.unix_ms(now) / 60_000 + 9 * 60;
+        let time = format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60);
+        let clock = match (r.clock.synced(), r.clock.is_set()) {
+            (true, _) => (format!("時計 {time} 同期済み"), true),
+            (false, true) => (format!("時計 {time} 未同期"), false),
+            (false, false) => ("時計 未同期".into(), false),
+        };
         Self {
-            usb,
-            received,
-            rssi: l.rssi.map_or("--".into(), |d| d.to_string()),
-            pings,
-            title: format!("{name}  {}", age(now.saturating_sub(l.at_ms) / 1000)),
-            detail: home.map_or(String::new(), |d| format!("家での受信 {d} dBm")),
-            // Only other programs' data is meant to be read.
-            text: if l.packet.is_none() { printable(&l.payload) } else { String::new() },
-            hex: hex(&l.payload),
+            head,
+            under,
+            tab5: dbm(reply.and_then(|p| p.rssi_tab5)),
+            home: dbm(reply.and_then(|p| p.rssi_home)),
+            rate: if total == 0 { "--".into() } else { format!("{ok}/{total}") },
+            lost: r.lost_in_a_row.to_string(),
+            sd,
+            clock,
+            other: r.other.as_ref().map(|o| {
+                let text = format!("他の受信 {} dBm {}", dbm(o.rssi), printable(&o.payload));
+                (text, hex(&o.payload))
+            }),
         }
     }
 
     pub fn draw<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
         d.clear(BG).ok();
-        text(d, "LoRa 受信テスト", MARGIN, 24, 2, DIM);
+        let (head, scale, color) = &self.head;
+        fill(d, 0, 440, *color);
+        let x = (WIDTH - cells(head) * CELL * scale) / 2;
+        text(d, head, x, 180 - 8 * scale, *scale, BG);
+        text(d, &self.under, MARGIN, 365, 3, BG);
 
-        let (usb, color) = self.usb.label();
-        d.fill_solid(&Rectangle::new(Point::new(0, 80), Size::new(WIDTH as u32, 130)), color).ok();
-        text(d, &usb, MARGIN, 116, if cells(&usb) > 20 { 3 } else { 4 }, BG);
+        let mut pair = |y, left: (&str, &str), right: (&str, &str)| {
+            for (x, (label, value)) in [(MARGIN, left), (RIGHT, right)] {
+                text(d, label, x, y, 3, INK);
+                text(d, value, x, y + 56, if cells(value) > 5 { 5 } else { 7 }, INK);
+            }
+        };
+        pair(460, ("Tab5 dBm", &self.tab5), ("家 dBm", &self.home));
+        pair(660, (&format!("直近{RECENT}回"), &self.rate), ("連続LOST", &self.lost));
 
-        text(d, "受信", MARGIN, 244, 3, DIM);
-        text(d, &self.received, MARGIN, 310, if self.received.len() > 6 { 4 } else { 6 }, INK);
-        text(d, "RSSI dBm", RIGHT, 244, 3, DIM);
-        text(d, &self.rssi, RIGHT, 310, 6, INK);
-        text(d, &self.pings, MARGIN, 440, 2, DIM);
+        let (sd, sd_ok) = self.sd.label();
+        status(d, 860, &sd, sd_ok);
+        status(d, 950, &self.clock.0, self.clock.1);
 
-        d.fill_solid(&Rectangle::new(Point::new(0, 500), Size::new(WIDTH as u32, 4)), DIM).ok();
-        text(d, &self.title, MARGIN, 530, 3, INK);
-        let mut y = 600;
-        for line in wrap(&self.detail, 3).iter().chain(wrap(&self.text, 3).iter().take(3)) {
-            text(d, line, MARGIN, y, 3, INK);
-            y += 60;
-        }
-        y += 10;
-        let lines = wrap_hex(&self.hex);
-        for (i, line) in lines.iter().take(MAX_HEX_LINES).enumerate() {
-            let more = i + 1 == MAX_HEX_LINES && lines.len() > MAX_HEX_LINES;
-            text(d, if more { "..." } else { line }, MARGIN, y, 2, DIM);
-            y += 42;
+        if let Some((line, hex)) = &self.other {
+            for (i, l) in wrap(line, 2).iter().take(2).enumerate() {
+                text(d, l, MARGIN, 1060 + i as i32 * 42, 2, INK);
+            }
+            for (i, l) in wrap_hex(hex).iter().take(2).enumerate() {
+                text(d, l, MARGIN, 1160 + i as i32 * 42, 2, INK);
+            }
         }
     }
 }
 
-fn age(s: u64) -> String {
-    match s {
-        0..=59 => format!("{s}秒前"),
-        60..=3599 => format!("{}分前", s / 60),
-        _ => format!("{}時間前", s / 3600),
+/// A status line; one that needs attention is white on red.
+fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, y: i32, s: &str, good: bool) {
+    if !good {
+        fill(d, y, 80, BAD);
     }
+    text(d, s, MARGIN, y + 16, 3, if good { INK } else { BG });
+}
+
+fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, y: i32, h: u32, color: Rgb565) {
+    d.fill_solid(&Rectangle::new(Point::new(0, y), Size::new(WIDTH as u32, h)), color).ok();
 }
 
 fn font() -> FontRenderer {
@@ -157,7 +185,8 @@ fn wrap(s: &str, scale: i32) -> Vec<String> {
     lines
 }
 
-/// Eight bytes per line, so positions are easy to count.
+/// Eight bytes per line, so positions are easy to count; the first two lines
+/// hold a whole ping or pong.
 fn wrap_hex(s: &str) -> Vec<String> {
     let bytes: Vec<&str> = s.split(' ').collect();
     bytes.chunks(8).map(|c| c.join(" ")).collect()
@@ -196,21 +225,42 @@ impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::frame::Rx;
+    use super::super::frame::{Kind, Packet, Rx};
     use super::*;
 
-    #[test]
-    fn labels_have_glyphs() {
+    const ALL_USB: [Usb; 5] = [Usb::Failed, Usb::Empty, Usb::Opening, Usb::Other { vid: 1, pid: 2 }, Usb::Connected];
+    const ALL_SD: [Sd; 3] = [Sd::Missing, Sd::Failed, Sd::Logging { rows: 1 }];
+
+    /// A run with one answered ping.
+    fn answered() -> Range {
         let mut r = Range::new(3, 1);
-        r.receive(Rx::Raw(b"x\xC7".to_vec()), 0);
-        let v = View::new(Usb::Empty, &r, 0);
-        let all = [Usb::Failed, Usb::Empty, Usb::Opening, Usb::Other { vid: 1, pid: 2 }, Usb::Connected]
-            .map(|u| u.label().0)
-            .concat()
-            + &v.pings
-            + &v.title
-            + "LoRa 受信テストまだ受信していませんRSSI dBm家での受信分前時間前";
-        assert_eq!(printable(all.as_bytes()), all);
+        r.ping(0, true);
+        r.ping(1000, true);
+        let pong = Packet { kind: Kind::Pong, from: 1, to: 3, seq: 1, unix: 1_798_254_000, home_rssi: Some(-93), home_count: 1 };
+        r.receive(Rx::Packet(pong, Some(-101)), 1500);
+        r
+    }
+
+    /// No text may be missing glyphs or run off the screen.
+    #[test]
+    fn labels_have_glyphs_and_fit() {
+        let mut waiting = Range::new(3, 1);
+        waiting.receive(Rx::Raw(b"x\xC7".to_vec()), 0);
+        let mut guessed = Range::new(3, 1);
+        guessed.clock.set_from_rtc(1_798_254_000, 0);
+        for r in [&waiting, &guessed, &answered()] {
+            for (usb, sd) in ALL_USB.iter().flat_map(|u| ALL_SD.map(|s| (*u, s))) {
+                let v = View::new(usb, sd, r, 0);
+                assert!(cells(&v.head.0) * CELL * v.head.1 <= WIDTH, "{}", v.head.0);
+                for (s, scale) in [(&v.head.0, 0), (&v.under, 3), (&v.sd.label().0, 3), (&v.clock.0, 3)] {
+                    assert_eq!(&printable(s.as_bytes()), s);
+                    assert!(MARGIN + cells(s) * CELL * scale <= WIDTH, "{s}");
+                }
+            }
+        }
+        for s in ["家 dBm", "直近", "回", "連続LOST", "他の受信"] {
+            assert_eq!(printable(s.as_bytes()), s);
+        }
     }
 
     #[test]
@@ -227,12 +277,19 @@ mod tests {
     }
 
     #[test]
-    fn view_changes_once_a_second() {
-        let mut r = Range::new(3, 1);
-        r.receive(Rx::Raw(b"HELLO\xC7".to_vec()), 1000);
-        let v = View::new(Usb::Connected, &r, 1000);
-        assert_eq!((v.rssi.as_str(), v.text.as_str(), v.hex.as_str()), ("-57", "HELLO", "48 45 4c 4c 4f"));
-        assert_eq!(v, View::new(Usb::Connected, &r, 1999));
-        assert_ne!(v, View::new(Usb::Connected, &r, 2000));
+    fn shows_the_last_ping() {
+        let sd = Sd::Logging { rows: 1 };
+        let mut r = answered();
+        let v = View::new(Usb::Connected, sd, &r, 1500);
+        assert_eq!((v.head.0.as_str(), v.tab5.as_str(), v.home.as_str()), ("OK", "-101", "-93"));
+        assert_eq!((v.rate.as_str(), v.clock.0.as_str()), ("1/1", "時計 12:00 同期済み"));
+        r.ping(6000, true);
+        r.timeout(8000);
+        let v = View::new(Usb::Connected, sd, &r, 8000);
+        assert_eq!((v.head.0.as_str(), v.tab5.as_str(), v.home.as_str()), ("LOST", "--", "--"));
+        assert_eq!((v.rate.as_str(), v.lost.as_str()), ("1/2", "1"));
+        assert_eq!(View::new(Usb::Empty, sd, &r, 8000).head.0, "USB未接続");
+        // Nothing to redraw until something changes.
+        assert_eq!(v, View::new(Usb::Connected, sd, &r, 9000));
     }
 }
