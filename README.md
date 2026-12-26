@@ -111,13 +111,14 @@ make fwup BOARD=paper APP=sketch
 
 ## LoRa range test (Tab5, USB-A dongle)
 
-**Not run on hardware yet**: it builds, and the packet code passes its host
-tests, but no Tab5 has been connected to a dongle with it.
+**Not run on hardware yet**: it builds, and the logic passes its host tests,
+but no Tab5 has been connected to a dongle with it.
 
 Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
-port. The screen shows the USB state, the packets received, the last RSSI and
-the last payload in text and hex; the log has the same. Every 5 s it pings the
-dongle at home and counts the answers. No WiFi, no SD card.
+port. Every 5 s it pings the dongle at home, which answers with a pong (a
+separate program on a PC). The screen shows a huge OK or LOST (no answer in
+2 s), the RSSI at both ends, the deliveries out of the last 20 pings, losses in
+a row, and the microSD and clock state. No WiFi.
 
 ```sh
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
@@ -128,10 +129,17 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 - The dongle must already be set to 115200 8N1, fixed addressing and RSSI byte
   on, channel 0, with both DIP switches ON (normal mode).
 - Plug it straight in; a hub won't work. USB-C stays free for flashing and logs.
-- Any packet is shown, not just this app's. The 16-byte ping/pong format is
-  described in `common/src/lora/frame.rs`.
+- Insert a FAT32 microSD card before power-on. Each boot starts a new
+  `lora-NNNN.csv`, one row per ping, written out at once. Without a card the
+  test still runs, under a red "SDなし" line. A ping that never reached the
+  dongle, or was out when it was unplugged, gets no row.
+- The clock comes from the pongs. Until the first one, rows have
+  `time_synced` = 0 and the RTC's time (or, if that was never set, the time
+  since power-on). Do one ping near home before setting off.
+- Packets from other programs are shown at the bottom, with their RSSI. The
+  16-byte ping/pong format is described in `common/src/lora/frame.rs`.
 - Preview the screen with
-  `cd common && cargo run --example lora_preview -- out.ppm [empty|other|data|pong]`.
+  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 

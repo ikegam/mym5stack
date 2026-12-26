@@ -48,6 +48,12 @@ esp_err_t tab5_usb5v_power(bool on);
 /* 5 V on Port A and the expansion connectors (IO expander 1, pin 2). */
 esp_err_t tab5_ext5v_power(bool on);
 
+/* RTC (RX8130): registers 0x10..0x16 = second, minute, hour, weekday bit,
+ * day, month, year in BCD. Reading gives ESP_ERR_INVALID_STATE unless
+ * tab5_rtc_write() set the time and the backup supply has lasted since. */
+esp_err_t tab5_rtc_read(uint8_t time[7]);
+esp_err_t tab5_rtc_write(const uint8_t time[7]);
+
 /* Tab5 Keyboard on ExtPort1 (I2C 0x6D, SDA G0 / SCL G1) in character mode.
  * ESP_ERR_NOT_FOUND when it is not attached. */
 esp_err_t tab5_keyboard_init(void);

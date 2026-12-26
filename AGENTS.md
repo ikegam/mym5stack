@@ -148,6 +148,13 @@ schematic notes and driver sources; **nothing is confirmed on hardware**.
   at exactly that moment may reboot the board.
 - The E220 outputs payload + RSSI with no framing. A 50 ms pause ends a packet;
   within one, `lora::frame::Decoder` searches for magic + CRC.
+- The main loop draws and writes the CSV only while no ping is out, so neither
+  lengthens the measured round trip.
+- RTC: RX8130 at 0x32 on the internal bus (`tab5_rtc.c`). It holds UTC and a
+  mark in the chip's RAM, because M5Stack's demo writes the month as 0 to 11.
+  Backup charging is off until bits 4 and 5 of register 0x1F are set.
+- The app mounts the microSD card without WiFi ever starting; the main app
+  has only done it after.
 - Adding a managed component makes the resolver bump unrelated ones in
   `components_esp32p4.lock` (it moved `eppp_link`). Diff the file and put the
   old version and hash back; the next build keeps them.
