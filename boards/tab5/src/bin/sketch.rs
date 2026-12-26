@@ -15,8 +15,6 @@ mod display;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-use core::convert::Infallible;
-
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::Rectangle;
@@ -26,6 +24,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::uart::{config::Config, UartDriver, UartRxDriver, UartTxDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::sys;
+use m5_common::landscape::{self, Landscape};
 use m5_common::sketch::{
     self, Apply, Board, Decoder, Key, Mark, Msg, Session, Stroke, TextCursor, Tools, TAB5_TOOLBAR, TAB5_VIEW,
 };
@@ -43,13 +42,7 @@ const POLL_MS: u32 = 8;
 /// Look for a keyboard this often while none is attached.
 const KEYBOARD_RETRY_MS: u64 = 5000;
 const CARET_BLINK_MS: u64 = 500;
-/// Which way the portrait panel is turned for landscape use. false: the
-/// panel's top edge is on the left; true: on the right. Flip it if the
-/// picture comes out upside down.
-const FLIP: bool = true;
-/// The landscape screen.
-const LW: i32 = display::HEIGHT as i32;
-const LH: i32 = display::WIDTH as i32;
+const PANEL: Size = Size::new(display::WIDTH, display::HEIGHT);
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
@@ -118,7 +111,7 @@ fn main() -> anyhow::Result<()> {
         }
 
         let (mut x, mut y) = (0u16, 0u16);
-        let touch = unsafe { tab5_touch_read(&mut x, &mut y) }.then(|| from_panel(Point::new(x as i32, y as i32)));
+        let touch = unsafe { tab5_touch_read(&mut x, &mut y) }.then(|| landscape::from_panel(Point::new(x as i32, y as i32), PANEL));
         match (touch, touch_in_canvas) {
             (Some(p), None) => {
                 let in_canvas = TAB5_VIEW.contains(p);
@@ -210,60 +203,8 @@ fn draw(lcd: &mut Lcd, m: &Mark) -> Rectangle {
     TAB5_VIEW.draw_mark(&mut Landscape(lcd), m, |c| Rgb565::from(sketch::PALETTE[c as usize]))
 }
 
-/// Panel pixel of landscape pixel `p`.
-fn panel_point(p: Point) -> Point {
-    if FLIP {
-        Point::new(p.y, LW - 1 - p.x)
-    } else {
-        Point::new(LH - 1 - p.y, p.x)
-    }
-}
-
-/// Landscape pixel of panel pixel `p` (touch).
-fn from_panel(p: Point) -> Point {
-    if FLIP {
-        Point::new(LW - 1 - p.y, p.x)
-    } else {
-        Point::new(p.y, LH - 1 - p.x)
-    }
-}
-
 fn to_panel(r: &Rectangle) -> Rectangle {
-    match r.bottom_right() {
-        Some(br) => {
-            let (a, b) = (panel_point(r.top_left), panel_point(br));
-            Rectangle::with_corners(a, b)
-        }
-        None => Rectangle::zero(),
-    }
-}
-
-/// The panel seen sideways, LW x LH.
-struct Landscape<'a>(&'a mut Lcd);
-
-impl OriginDimensions for Landscape<'_> {
-    fn size(&self) -> Size {
-        Size::new(LW as u32, LH as u32)
-    }
-}
-
-impl DrawTarget for Landscape<'_> {
-    type Color = Rgb565;
-    type Error = Infallible;
-
-    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Infallible> {
-        self.0.draw_iter(
-            pixels
-                .into_iter()
-                .filter(|Pixel(p, _)| p.x >= 0 && p.y >= 0 && p.x < LW && p.y < LH)
-                .map(|Pixel(p, c)| Pixel(panel_point(p), c)),
-        )
-    }
-
-    fn fill_solid(&mut self, area: &Rectangle, color: Rgb565) -> Result<(), Infallible> {
-        let area = area.intersection(&self.bounding_box());
-        self.0.fill_solid(&to_panel(&area), color)
-    }
+    landscape::area_to_panel(r, PANEL)
 }
 
 /// The Tab5 Keyboard, looked for again every few seconds while absent.

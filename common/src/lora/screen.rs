@@ -1,5 +1,5 @@
-//! Range test screen (720x1280 portrait, RGB565): black on white and large,
-//! to be readable outdoors.
+//! Range test screen (1280x720 landscape, RGB565): black on white and large,
+//! to be readable outdoors. `crate::landscape` turns it onto the panel.
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
@@ -9,13 +9,16 @@ use u8g2_fonts::{fonts, FontRenderer};
 
 use super::range::{hex, Range, RECENT};
 
-pub const WIDTH: i32 = 720;
-pub const HEIGHT: i32 = 1280;
+pub const WIDTH: i32 = 1280;
+pub const HEIGHT: i32 = 720;
 
 const MARGIN: i32 = 28;
 /// Width of an ASCII character of the 16 px font; kanji are twice as wide.
 const CELL: i32 = 8;
-const RIGHT: i32 = WIDTH / 2 + MARGIN;
+/// The big word is on the left half, the numbers are on the right.
+const HALF: i32 = WIDTH / 2;
+/// Height of the big word and the numbers beside it.
+const TOP: i32 = 480;
 
 const BG: Rgb565 = Rgb565::WHITE;
 const INK: Rgb565 = Rgb565::BLACK;
@@ -117,45 +120,43 @@ impl View {
     pub fn draw<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
         d.clear(BG).ok();
         let (head, scale, color) = &self.head;
-        fill(d, 0, 440, *color);
-        let x = (WIDTH - cells(head) * CELL * scale) / 2;
-        text(d, head, x, 180 - 8 * scale, *scale, BG);
-        text(d, &self.under, MARGIN, 365, 3, BG);
+        fill(d, 0, 0, HALF, TOP, *color);
+        let x = (HALF - cells(head) * CELL * scale) / 2;
+        text(d, head, x, 200 - 8 * scale, *scale, BG);
+        text(d, &self.under, MARGIN, 400, 3, BG);
 
-        let mut pair = |y, left: (&str, &str), right: (&str, &str)| {
-            for (x, (label, value)) in [(MARGIN, left), (RIGHT, right)] {
-                text(d, label, x, y, 3, INK);
-                text(d, value, x, y + 56, if cells(value) > 5 { 5 } else { 7 }, INK);
-            }
-        };
-        pair(460, ("Tab5 dBm", &self.tab5), ("家 dBm", &self.home));
-        pair(660, (&format!("直近{RECENT}回"), &self.rate), ("連続LOST", &self.lost));
+        let recent = format!("直近{RECENT}回");
+        let numbers = [("Tab5 dBm", &self.tab5), ("家 dBm", &self.home), (&recent, &self.rate), ("連続LOST", &self.lost)];
+        for (i, (label, value)) in numbers.into_iter().enumerate() {
+            let i = i as i32;
+            let (x, y) = (HALF + i % 2 * HALF / 2 + MARGIN, 30 + i / 2 * TOP / 2);
+            text(d, label, x, y, 3, INK);
+            text(d, value, x, y + 64, if cells(value) > 5 { 5 } else { 7 }, INK);
+        }
 
         let (sd, sd_ok) = self.sd.label();
-        status(d, 860, &sd, sd_ok);
-        status(d, 950, &self.clock.0, self.clock.1);
+        status(d, 0, &sd, sd_ok);
+        status(d, HALF, &self.clock.0, self.clock.1);
 
         if let Some((line, hex)) = &self.other {
-            for (i, l) in wrap(line, 2).iter().take(2).enumerate() {
-                text(d, l, MARGIN, 1060 + i as i32 * 42, 2, INK);
-            }
-            for (i, l) in wrap_hex(hex).iter().take(2).enumerate() {
-                text(d, l, MARGIN, 1160 + i as i32 * 42, 2, INK);
+            for (l, y) in [(line, 600), (hex, 650)] {
+                text(d, &cut(l, 2), MARGIN, y, 2, INK);
             }
         }
     }
 }
 
 /// A status line; one that needs attention is white on red.
-fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, y: i32, s: &str, good: bool) {
+fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, s: &str, good: bool) {
+    let y = TOP + 10;
     if !good {
-        fill(d, y, 80, BAD);
+        fill(d, x, y, HALF, 80, BAD);
     }
-    text(d, s, MARGIN, y + 16, 3, if good { INK } else { BG });
+    text(d, s, x + MARGIN, y + 16, 3, if good { INK } else { BG });
 }
 
-fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, y: i32, h: u32, color: Rgb565) {
-    d.fill_solid(&Rectangle::new(Point::new(0, y), Size::new(WIDTH as u32, h)), color).ok();
+fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, w: i32, h: i32, color: Rgb565) {
+    d.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)), color).ok();
 }
 
 fn font() -> FontRenderer {
@@ -173,23 +174,14 @@ fn cells(s: &str) -> i32 {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
-fn wrap(s: &str, scale: i32) -> Vec<String> {
-    let max = (WIDTH - 2 * MARGIN) / (CELL * scale);
-    let mut lines: Vec<String> = Vec::new();
-    for c in s.chars() {
-        match lines.last_mut() {
-            Some(l) if cells(l) + cells(c.encode_utf8(&mut [0; 4])) <= max => l.push(c),
-            _ => lines.push(c.into()),
-        }
-    }
-    lines
-}
-
-/// Eight bytes per line, so positions are easy to count; the first two lines
-/// hold a whole ping or pong.
-fn wrap_hex(s: &str) -> Vec<String> {
-    let bytes: Vec<&str> = s.split(' ').collect();
-    bytes.chunks(8).map(|c| c.join(" ")).collect()
+/// As much of `s` as fits on a line.
+fn cut(s: &str, scale: i32) -> String {
+    let mut left = (WIDTH - 2 * MARGIN) / (CELL * scale);
+    let fits = |c: &char| {
+        left -= if c.is_ascii() { 1 } else { 2 };
+        left >= 0
+    };
+    s.chars().take_while(fits).collect()
 }
 
 /// The 16 px font with every pixel drawn as a `scale`² square.
@@ -251,10 +243,10 @@ mod tests {
         for r in [&waiting, &guessed, &answered()] {
             for (usb, sd) in ALL_USB.iter().flat_map(|u| ALL_SD.map(|s| (*u, s))) {
                 let v = View::new(usb, sd, r, 0);
-                assert!(cells(&v.head.0) * CELL * v.head.1 <= WIDTH, "{}", v.head.0);
+                assert!(cells(&v.head.0) * CELL * v.head.1 <= HALF, "{}", v.head.0);
                 for (s, scale) in [(&v.head.0, 0), (&v.under, 3), (&v.sd.label().0, 3), (&v.clock.0, 3)] {
                     assert_eq!(&printable(s.as_bytes()), s);
-                    assert!(MARGIN + cells(s) * CELL * scale <= WIDTH, "{s}");
+                    assert!(MARGIN + cells(s) * CELL * scale <= HALF, "{s}");
                 }
             }
         }
@@ -270,10 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn wraps_by_width() {
-        assert_eq!(wrap(&"a".repeat(28), 3), ["a".repeat(27), "a".into()]);
-        assert_eq!(wrap(&"家".repeat(14), 3).len(), 2);
-        assert!(wrap("", 3).is_empty());
+    fn cuts_by_width() {
+        assert_eq!(cut(&"a".repeat(80), 2), "a".repeat(76));
+        assert_eq!(cut(&"家".repeat(80), 2), "家".repeat(38));
+        assert_eq!(cut("家", 2), "家");
     }
 
     #[test]

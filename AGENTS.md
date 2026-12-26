@@ -90,6 +90,9 @@ save you (and your user's tokens) from re-discovering it.
     (symptom: `send_op_cond` 0x107 and boot loops).
   - SDIO pin options in 2.x are `CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_*_SLOT_1`.
   - Bring WiFi up **before** mounting the microSD card; both use the SDMMC host.
+- Sideways screens (sketch, lora_range) draw through `m5_common::landscape`;
+  `TURN_LEFT` there is the one place that sets the direction, for drawing and
+  touch.
 - microSD: enable LDO channel 4 at 3.3 V first; SDMMC0 4-bit
   (CMD 44, CLK 43, D0–D3 39–42).
 - Internal I2C bus: port 1, SDA 31 / SCL 32 (touch, IO expanders).

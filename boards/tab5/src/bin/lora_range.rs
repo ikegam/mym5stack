@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
+use m5_common::landscape::Landscape;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220;
@@ -95,7 +96,7 @@ fn main() -> anyhow::Result<()> {
         if !range.waiting() {
             let view = View::new(usb, sd, &range, now());
             if shown.as_ref() != Some(&view) {
-                view.draw(&mut canvas);
+                view.draw(&mut Landscape(&mut canvas));
                 lcd.blit(&canvas);
                 if shown.is_none() {
                     lcd.brightness(100)?;
