@@ -1,10 +1,11 @@
 //! Render the Tab5 LoRa range test screen to a PPM:
 //!
-//!   lora_preview out.ppm [empty|data|ok|lost] [portrait] [chat] [input]
+//!   lora_preview out.ppm [empty|data|ok|lost] [portrait] [chat] [input] [running|result]
 use std::convert::Infallible;
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
+use m5_common::lora::bench::{Bench, ROUNDS};
 use m5_common::lora::frame::{Kind, Packet, Rx, Text};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::Link;
@@ -84,6 +85,20 @@ fn main() {
         }
         link.say("つぎのメッセージ".into(), now);
     }
+    let mut bench = Bench::new(3, 0);
+    let rounds = if args.iter().any(|a| a == "result") { ROUNDS } else { 3 };
+    if rounds == ROUNDS || args.iter().any(|a| a == "running") {
+        let mut idle = Link::new(3, 1, 0);
+        bench.toggle(0, &idle);
+        bench.update(0, true, &mut idle);
+        for i in 0..rounds as u64 {
+            let mut packet = bench.packet().unwrap().to_vec();
+            bench.sent(i * 3024);
+            packet.push(164);
+            bench.receive(&packet, (i + 1) * 3024);
+            bench.update((i + 1) * 3024, true, &mut idle);
+        }
+    }
     let mut input = Input::default();
     if args.iter().any(|a| a == "input") {
         input.key(Key::Tab);
@@ -94,7 +109,7 @@ fn main() {
     let portrait = args.iter().any(|a| a == "portrait");
     let (w, h) = if portrait { (720, 1280) } else { (1280, 720) };
     let mut fb = Fb(vec![Rgb565::BLACK; (w * h) as usize], Size::new(w, h));
-    View::new(usb, sd, &link, &input, 100_000).draw(&mut fb);
+    View::new(usb, sd, &link, &bench, &input, 100_000).draw(&mut fb);
     if input.is_open() {
         draw_input(&mut fb, &input);
     }

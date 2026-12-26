@@ -23,6 +23,9 @@ const REFUSED_MS: u64 = 1000;
 /// Before trying again on a busy channel: at least this, and at most as much
 /// again, so that two senders don't keep colliding.
 const BUSY_MS: u64 = 300;
+/// Home asks its dongle for the status up to 1.3 s after an answer. A long
+/// packet would be lost then.
+const SETTLE_MS: u64 = 1200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tx {
@@ -76,6 +79,8 @@ pub struct Link {
     quiet_until: u64,
     unsure: Option<Unsure>,
     ask: Ask,
+    /// When something last came in.
+    heard: Option<u64>,
     /// For random pauses.
     random: u32,
     /// Messages for the log; the caller takes them out.
@@ -95,6 +100,7 @@ impl Link {
             quiet_until: 0,
             unsure: None,
             ask: Ask::No,
+            heard: None,
             random: first_seq as u32,
             notes: Vec::new(),
         }
@@ -153,6 +159,25 @@ impl Link {
         Some(Tx::Text(text))
     }
 
+    /// Instead of `next`, before a throughput test: whether everything has
+    /// been answered and settled. May want the status first.
+    pub fn pause(&mut self, now: u64) -> bool {
+        if self.range.waiting() || self.chat.waiting() || now < self.quiet_until || self.ask != Ask::No {
+            return false;
+        }
+        if self.unsure.is_some() {
+            self.ask = Ask::Wanted;
+            return false;
+        }
+        self.heard.is_none_or(|t| now >= t + SETTLE_MS)
+    }
+
+    /// After a throughput test: whether the channel was busy then says nothing
+    /// about the next packet, so the dongle is asked before that.
+    pub fn resume(&mut self) {
+        self.unsure = self.unsure.or(Some(Unsure::Ack));
+    }
+
     /// Whether the dongle should be asked for its status now. Then call
     /// `asked`, and `status` with the answer.
     pub fn wants_status(&self) -> bool {
@@ -199,6 +224,7 @@ impl Link {
     /// Takes something received: the row of the ping it answers, if any, and
     /// a line for the log.
     pub fn receive(&mut self, rx: Rx, now: u64) -> (Option<Row>, String) {
+        self.heard = Some(now);
         let ours = |from, to| from == self.home && to == self.me;
         match &rx {
             Rx::Text(t, rssi) if ours(t.from, t.to) => {

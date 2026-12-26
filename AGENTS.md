@@ -162,7 +162,10 @@ and driver sources.
 - `e220::Modem` (its own crate, in the lora-e220 repository) is the only thing
   that writes to the dongle. It refuses a packet while the one before is still
   going out, by an estimate for the settings in `lora_range.rs`.
-- `lora::link::Link` decides everything that is sent: one packet at a time,
+- `lora::bench::Bench` (throughput test) takes over from `Link` while
+  `busy`: no pings, no messages, and no status questions. An echo of its own
+  must never be sent back.
+- Otherwise `lora::link::Link` decides everything that is sent: one packet at a time,
   none while an answer may come. Don't write to the dongle around it.
 - Typing redraws only the input line (`draw_input`, `Lcd::blit_area`); a full
   redraw per key would copy the whole frame buffer.

@@ -1,12 +1,16 @@
 //! The run's CSV logs: one row per ping, and one per text message in a file
-//! of their own. The formats are in the parent project's `docs/log-format.md`.
+//! of their own, and one per throughput test in another. The formats are in the parent project's `docs/log-format.md`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use super::bench::{End, Report, SIZE};
+
 pub const HEADER: &str = "unix_ms,time_synced,seq,result,rssi_tab5_dbm,rssi_home_dbm,rtt_ms,home_count";
 pub const NOTES_HEADER: &str = "unix_ms,time_synced,direction,text";
+pub const BENCH_HEADER: &str =
+    "unix_ms,time_synced,result,size,sent,ok,bps_one_way,bps_total,rssi_tab5_dbm,rtt_ms,elapsed_ms";
 /// Rows kept for later while the card can't be written: about 80 minutes.
 const MAX_UNWRITTEN: usize = 1000;
 
@@ -60,11 +64,43 @@ impl Note {
     }
 }
 
+/// A throughput test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchRow {
+    /// When the first packet was sent.
+    pub unix_ms: u64,
+    pub synced: bool,
+    pub report: Report,
+}
+
+impl BenchRow {
+    pub fn csv(&self) -> String {
+        let r = &self.report;
+        let result = match r.end {
+            End::Done => "done",
+            End::Cancelled => "cancelled",
+            End::Failed => "failed",
+        };
+        format!(
+            "{},{},{result},{SIZE},{},{},{},{},{},{},{}",
+            self.unix_ms,
+            self.synced as u8,
+            r.sent,
+            r.ok,
+            r.bps(),
+            2 * r.bps(),
+            r.rssi.map_or(String::new(), |v| v.to_string()),
+            r.rtt_ms.map_or(String::new(), |v| v.to_string()),
+            r.elapsed_ms,
+        )
+    }
+}
+
 /// A log file, on the card after every row.
 pub struct CsvLog {
     path: PathBuf,
     header: &'static str,
-    /// `None` before the first note and after an error: open it before the
+    /// `None` before the first row and after an error: open it before the
     /// next row.
     file: Option<File>,
     unwritten: Vec<String>,
@@ -85,9 +121,18 @@ impl CsvLog {
     /// The log of text messages that goes with this one, `notes-NNNN.csv`.
     /// The file appears with the first message.
     pub fn notes(&self) -> Self {
+        self.beside("notes", NOTES_HEADER)
+    }
+
+    /// The same for throughput tests, `bench-NNNN.csv`.
+    pub fn bench(&self) -> Self {
+        self.beside("bench", BENCH_HEADER)
+    }
+
+    fn beside(&self, kind: &str, header: &'static str) -> Self {
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let path = self.path.with_file_name(name.replacen("lora", "notes", 1));
-        Self { path, header: NOTES_HEADER, file: None, unwritten: Vec::new(), rows: 0 }
+        let path = self.path.with_file_name(name.replacen("lora", kind, 1));
+        Self { path, header, file: None, unwritten: Vec::new(), rows: 0 }
     }
 
     pub fn path(&self) -> &Path {
@@ -216,6 +261,22 @@ mod tests {
         let want = "1767225600000,1,sent,\"公園, \"\"北\"\" 入口\"\n1767225600000,0,received,\"OK\"\n";
         assert_eq!(fs::read_to_string(notes.path()).unwrap(), format!("{NOTES_HEADER}\n{want}"));
         assert_eq!(fs::read_to_string(log.path()).unwrap(), format!("{HEADER}\n"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn throughput_tests_have_their_own_file() {
+        let dir = temp_dir("bench");
+        let mut log = CsvLog::create(&dir).unwrap().bench();
+        assert!(log.path().ends_with("bench-0001.csv") && !log.path().exists());
+        let report = Report { end: End::Done, sent: 6, ok: 6, elapsed_ms: 18_144, rssi: Some(-92), rtt_ms: Some(3024) };
+        let row = BenchRow { unix_ms: 1_767_225_600_000, synced: true, report };
+        // The example in docs/log-format.md.
+        log.push(row.csv()).unwrap();
+        let none = Report { end: End::Cancelled, sent: 0, ok: 0, elapsed_ms: 0, rssi: None, rtt_ms: None };
+        log.push(BenchRow { report: none, ..row }.csv()).unwrap();
+        let want = "1767225600000,1,done,197,6,6,521,1042,-92,3024,18144\n1767225600000,1,cancelled,197,0,0,0,0,,,0\n";
+        assert_eq!(fs::read_to_string(log.path()).unwrap(), format!("{BENCH_HEADER}\n{want}"));
         fs::remove_dir_all(dir).unwrap();
     }
 

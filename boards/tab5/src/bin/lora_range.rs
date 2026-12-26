@@ -7,6 +7,8 @@
 //!
 //! With the Tab5 Keyboard, typed messages go home, and to a CSV of their own.
 //! Messages from home are shown with or without it.
+//!
+//! A button on the screen, or Enter, measures the throughput to home and back.
 
 #[allow(dead_code)]
 #[path = "../display.rs"]
@@ -17,13 +19,17 @@ mod keyboard;
 mod lora_serial;
 #[path = "../sdcard.rs"]
 mod sdcard;
+#[allow(dead_code)]
+#[path = "../touch.rs"]
+mod touch;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use embedded_graphics::geometry::OriginDimensions;
+use embedded_graphics::geometry::{OriginDimensions, Point};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
+use m5_common::lora::bench::Bench;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
@@ -31,12 +37,13 @@ use m5_common::lora::frame::{Decoder, Rx};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::range::hex;
-use m5_common::lora::screen::{draw_input, input_area, Sd, Usb, View};
+use m5_common::lora::screen::{button_area, draw_input, input_area, Sd, Usb, View};
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
 use display::{Lcd, Offscreen, HEIGHT};
 use keyboard::Keyboard;
 use lora_serial::{LoraSerial, State, DONGLE};
+use touch::Touch;
 
 extern "C" {
     fn tab5_rtc_read(time: *mut u8) -> sys::esp_err_t;
@@ -57,33 +64,9 @@ const CONFIG: Config = Config::range_test(SELF as u16);
 const LOOP_MS: u32 = 30;
 const TILT_EVERY_MS: u64 = 100;
 
-/// Throughput test, driven by `bench.rb` at home. "LBE..." is sent back as it
-/// came; "LBS", count, size asks for that many packets "LBD", index, filler.
-/// Pings and messages pause until nothing of it has come for a while.
-#[derive(Default)]
-struct Bench {
-    queue: std::collections::VecDeque<Vec<u8>>,
-    until: u64,
-}
-
-const BENCH_PAUSE_MS: u64 = 4000;
-
-impl Bench {
-    fn receive(&mut self, data: &[u8], now: u64) {
-        match data {
-            [b'L', b'B', b'E', ..] => self.queue.push_back(data.to_vec()),
-            [b'L', b'B', b'S', count, size] => {
-                for i in 0..*count {
-                    let mut p = vec![b'L', b'B', b'D', i];
-                    p.resize((*size as usize).clamp(4, 197), i ^ 0x55);
-                    self.queue.push_back(p);
-                }
-            }
-            _ => return,
-        }
-        self.until = now + BENCH_PAUSE_MS;
-    }
-}
+/// Holding Enter down, or hitting it once more after a message, doesn't count
+/// for the throughput test.
+const ENTER_PAUSE_MS: u64 = 1000;
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
@@ -109,6 +92,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let mut notes = csv.as_ref().map(CsvLog::notes);
+    let mut bench_csv = csv.as_ref().map(CsvLog::bench);
 
     let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() } as u16);
     let mut input = Input::default();
@@ -128,6 +112,8 @@ fn main() -> anyhow::Result<()> {
     let mut auto_turn = AutoTurn::new(KEYBOARD);
     let mut next_tilt = 0;
     let mut keyboard = Keyboard::new();
+    let touch = Touch::start().inspect_err(|e| log::error!("touch: {e}")).ok();
+    let mut last_enter = None;
 
     let mut modem = match LoraSerial::start(CONFIG.baud.bps(), now) {
         Ok(port) => Some(Modem::with_framer(port, CONFIG, Decoder::new(&CONFIG))?),
@@ -139,7 +125,7 @@ fn main() -> anyhow::Result<()> {
     let mut shown: Option<(View, Turn)> = None;
     let mut shown_input = Input::default();
     let mut last_usb = None;
-    let mut bench = Bench::default();
+    let mut bench = Bench::new(SELF, unsafe { sys::esp_random() } as u16);
     loop {
         let usb = modem.as_ref().map_or(Usb::Failed, |m| usb_state(m.transport().state()));
         if last_usb != Some(usb) {
@@ -156,13 +142,40 @@ fn main() -> anyhow::Result<()> {
                 log::info!("turn: {was:?} -> {:?}, acceleration {xyz:?}", auto_turn.turn());
             }
         }
+        // Before drawing, which takes time that would count as the radio's.
+        if let Some(modem) = &mut modem {
+            if let Some(packet) = bench.packet() {
+                match modem.send(now(), Target::Address { address: HOME as u16, channel: CONFIG.channel }, packet) {
+                    Ok(_) => bench.sent(now()),
+                    Err(Error::Busy { .. }) => {} // the packet before is still going out
+                    Err(e) => {
+                        log::warn!("bench: {e}");
+                        bench.failed(now(), &link);
+                    }
+                }
+            }
+        }
+
+        let tapped = touch.as_ref().and_then(Touch::take_tap).is_some_and(|(x, y)| {
+            let turn = auto_turn.turn();
+            !input.is_open() && button_area(turn.size(lcd.size())).contains(turn.from_panel(Point::new(x, y), lcd.size()))
+        });
+        if tapped && usb == Usb::Connected {
+            bench.toggle(now(), &link);
+        }
         for key in keyboard.poll(now()).iter().flat_map(|event| Key::parse(event)) {
+            if key == Key::Enter {
+                let again = last_enter.replace(now()).is_some_and(|t| now() < t + ENTER_PAUSE_MS);
+                if !input.is_open() && !again && usb == Usb::Connected {
+                    bench.toggle(now(), &link);
+                }
+            }
             if let Some(text) = input.key(key) {
                 link.say(text, now());
             }
         }
 
-        let view = (View::new(usb, sd, &link, &input, now()), auto_turn.turn());
+        let view = (View::new(usb, sd, &link, &bench, &input, now()), auto_turn.turn());
         if shown.as_ref() != Some(&view) {
             let mut turned = Turned(&mut canvas, view.1);
             view.0.draw(&mut turned);
@@ -198,26 +211,22 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        for row in std::mem::take(&mut bench.rows) {
+            log::info!("bench {}", row.csv());
+            if let Some(Err(e)) = bench_csv.as_mut().map(|b| b.push(row.csv())) {
+                log::error!("sd: bench: {e}");
+                sd = Sd::Failed;
+            }
+        }
+
         let Some(modem) = &mut modem else {
             std::thread::sleep(Duration::from_millis(LOOP_MS as u64));
             continue;
         };
         let mut rows: Vec<Row> = Vec::new();
-        if let Some(packet) = bench.queue.front() {
-            match modem.send(now(), Target::Address { address: HOME as u16, channel: CONFIG.channel }, packet) {
-                Ok(_) => {
-                    bench.queue.pop_front();
-                    bench.until = now() + BENCH_PAUSE_MS;
-                }
-                Err(Error::Busy { .. }) => {} // the packet before is still going out
-                Err(e) => {
-                    log::warn!("bench: {e}");
-                    bench.queue.clear();
-                }
-            }
-        }
-        let benching = now() < bench.until;
-        if let Some(tx) = (!benching).then(|| link.next(now(), usb == Usb::Connected)).flatten() {
+        let benching = bench.busy(now());
+        let hold = usb == Usb::Connected && (benching || bench.starting());
+        if let Some(tx) = (!hold).then(|| link.next(now(), usb == Usb::Connected)).flatten() {
             let packet = tx.encode();
             // Everyone may listen to pings, to see where they still arrive. Only
             // home answers, as they carry its address.
@@ -231,7 +240,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        if link.wants_status() {
+        if link.wants_status() && !benching {
             match modem.ask_status(now(), MayLosePacket) {
                 Ok(()) => link.asked(),
                 Err(Error::Busy { .. }) => {} // next time around
@@ -248,10 +257,8 @@ fn main() -> anyhow::Result<()> {
         loop {
             match modem.poll(checked) {
                 Ok(Some(Event::Received { at_ms, item })) => {
-                    // The RSSI byte comes last.
-                    if let Rx::Raw(raw) = &item {
-                        let data = &raw[..raw.len().saturating_sub(1)];
-                        bench.receive(data, now());
+                    if matches!(&item, Rx::Raw(raw) if bench.receive(raw, at_ms)) {
+                        continue;
                     }
                     let (answered, line) = link.receive(item, at_ms);
                     log::info!("{line}");
@@ -273,6 +280,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         link.timeout(checked);
+        bench.update(checked, usb == Usb::Connected, &mut link);
         for row in rows {
             log::info!("csv {}", row.csv());
             if let Some(csv) = &mut csv {
@@ -285,7 +293,7 @@ fn main() -> anyhow::Result<()> {
                 };
             }
             // Messages that couldn't be written get another chance.
-            if let Some(Err(e)) = notes.as_mut().map(CsvLog::flush) {
+            if let Some(Err(e)) = notes.iter_mut().chain(&mut bench_csv).map(CsvLog::flush).find(Result::is_err) {
                 log::error!("sd: notes: {e}");
                 sd = Sd::Failed;
             }

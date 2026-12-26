@@ -7,6 +7,7 @@ use embedded_graphics::primitives::Rectangle;
 use u8g2_fonts::types::{FontColor, VerticalPosition};
 use u8g2_fonts::{fonts, FontRenderer};
 
+use super::bench::{Bench, End, Shown, ROUNDS};
 use super::chat::{Message, State};
 use super::input::Input;
 use super::link::Link;
@@ -20,6 +21,9 @@ const STATUS_H: i32 = 80;
 const LINE_H: i32 = 40;
 const LABEL_W: i32 = 8 * CELL * 2;
 const INPUT_H: i32 = 2 * LINE_H + 16;
+const BUTTON_H: i32 = 108;
+/// Two lines beside or above the button.
+const BENCH_LINE_H: i32 = 50;
 
 /// Where things go, as x, y, width, height.
 struct Layout {
@@ -29,8 +33,11 @@ struct Layout {
     /// Two by two numbers.
     numbers: Area,
     status: [Area; 2],
-    /// The rest, down to the bottom.
+    /// The rest, down to `bench`.
     rest: i32,
+    /// Lines about the throughput test: x, y, width. Below or beside, the button.
+    bench: (i32, i32, i32),
+    button: Area,
 }
 
 type Area = (i32, i32, i32, i32);
@@ -40,15 +47,20 @@ impl Layout {
     fn new(size: Size, chat: bool) -> Self {
         let width = size.width as i32;
         if size.width > size.height {
-            let (half, top) = (width / 2, if chat { 300 } else { 480 });
+            let (half, top) = (width / 2, if chat { 300 } else { 400 });
             let status = [0, half].map(|x| (x, top + 10, half, STATUS_H));
-            Self { width, head: (0, 0, half, top), numbers: (half, 0, half, top), status, rest: top + 100 }
+            let y = size.height as i32 - BUTTON_H - 12;
+            let button = (MARGIN, y, 400, BUTTON_H);
+            let bench = (2 * MARGIN + 400, y, width - 3 * MARGIN - 400);
+            Self { width, head: (0, 0, half, top), numbers: (half, 0, half, top), status, rest: top + 100, bench, button }
         } else {
-            let (head, numbers) = if chat { (300, 310) } else { (440, 420) };
-            let y = if chat { 615 } else { 850 };
+            let (head, numbers) = if chat { (300, 310) } else { (380, 400) };
+            let y = if chat { 615 } else { 790 };
             let status = [y, y + 90].map(|y| (0, y, width, STATUS_H));
             let numbers = (0, y - numbers, width, numbers);
-            Self { width, head: (0, 0, width, head), numbers, status, rest: y + 190 }
+            let button = (MARGIN, size.height as i32 - BUTTON_H - 12, width - 2 * MARGIN, BUTTON_H);
+            let bench = (MARGIN, button.1 - 2 * BENCH_LINE_H, width - 2 * MARGIN);
+            Self { width, head: (0, 0, width, head), numbers, status, rest: y + 190, bench, button }
         }
     }
 
@@ -62,6 +74,7 @@ const INK: Rgb565 = Rgb565::BLACK;
 const INPUT_BG: Rgb565 = Rgb565::new(31, 62, 22);
 const GOOD: Rgb565 = Rgb565::new(0, 28, 4);
 const BAD: Rgb565 = Rgb565::new(22, 0, 0);
+const OFF: Rgb565 = Rgb565::new(18, 36, 18);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usb {
@@ -108,12 +121,15 @@ pub struct View {
     clock: (String, bool),
     other: Option<(String, String)>,
     messages: Vec<Message>,
+    bench: Shown,
+    /// Whether a test can be started.
+    ready: bool,
     /// Whether the input line covers the bottom.
     input: bool,
 }
 
 impl View {
-    pub fn new(usb: Usb, sd: Sd, link: &Link, input: &Input, now: u64) -> Self {
+    pub fn new(usb: Usb, sd: Sd, link: &Link, bench: &Bench, input: &Input, now: u64) -> Self {
         let r = &link.range;
         let reply = r.last.and_then(|l| l.reply);
         let head = match (usb, r.last) {
@@ -158,6 +174,8 @@ impl View {
                 (text, hex(&o.payload))
             }),
             messages: link.chat.messages().cloned().collect(),
+            bench: bench.shown(),
+            ready: usb == Usb::Connected,
             input: input.is_open(),
         }
     }
@@ -165,7 +183,7 @@ impl View {
     pub fn draw<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
         let chat = self.input || !self.messages.is_empty();
         let layout = Layout::new(d.size(), chat);
-        let bottom = d.size().height as i32;
+        let bottom = if self.input { input_area(d.size()).top_left.y } else { layout.bench.1 };
         d.clear(BG).ok();
         let (head, scale, color) = &self.head;
         let scale = &if chat { (*scale).min(12) } else { *scale };
@@ -188,20 +206,41 @@ impl View {
         status(d, layout.status[0], &sd, sd_ok);
         status(d, layout.status[1], &self.clock.0, self.clock.1);
 
+        if !self.input {
+            self.draw_bench(d, &layout);
+        }
         if !chat {
             if let Some((line, hex)) = &self.other {
-                for (l, y) in [(line, layout.rest), (hex, layout.rest + 50)] {
+                for (l, y) in [(line, layout.rest), (hex, layout.rest + LINE_H)] {
                     text(d, &cut(l, layout.width, 2), MARGIN, y, 2, INK);
                 }
             }
             return;
         }
-        let mut bottom = bottom - if self.input { INPUT_H } else { 0 };
+        let mut bottom = bottom;
         if let (Some((line, _)), false) = (&self.other, self.input) {
             bottom -= LINE_H;
             text(d, &cut(line, layout.width, 2), MARGIN, bottom, 2, INK);
         }
         self.draw_messages(d, &layout, bottom);
+    }
+
+    /// The button for the throughput test, and its progress or result.
+    fn draw_bench<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D, layout: &Layout) {
+        let (label, color) = match self.bench {
+            Shown::Idle(_) => ("速度測定", if self.ready { INK } else { OFF }),
+            _ => ("中止", BAD),
+        };
+        fill(d, layout.button, color);
+        let (x, y, w, _) = layout.button;
+        for (s, y, scale) in [(label, y + 16, 4), (KEY_HINT, y + 74, 2)] {
+            text(d, s, x + (w - cells(s) * CELL * scale) / 2, y, scale, BG);
+        }
+        let (x, y, w) = layout.bench;
+        for (i, l) in (0..).zip(bench_lines(self.bench)) {
+            debug_assert!(cells(&l) * CELL * 3 <= w, "{l}");
+            text(d, &l, x, y + 6 + i * BENCH_LINE_H, 3, INK);
+        }
     }
 
     /// The newest messages that fit above `bottom`.
@@ -226,6 +265,40 @@ impl View {
             }
         }
     }
+}
+
+const KEY_HINT: &str = "Enterキー";
+
+fn bench_lines(bench: Shown) -> [String; 2] {
+    let report = match bench {
+        Shown::Idle(None) => return Default::default(),
+        Shown::Starting => return ["まもなく測ります".into(), String::new()],
+        Shown::Running { over, ok } => {
+            return [format!("測定中 {over}/{ROUNDS}"), format!("届いた {ok}")];
+        }
+        Shown::Idle(Some(r)) => r,
+    };
+    let start = match report.end {
+        End::Done => "",
+        End::Cancelled => "中止 ",
+        End::Failed => "失敗 ",
+    };
+    if report.sent == 0 {
+        return [start.into(), String::new()];
+    }
+    let bps = report.bps();
+    let rssi = report.rssi.map_or("--".into(), |v| v.to_string());
+    let rtt = report.rtt_ms.map_or("--".into(), |v| v.to_string());
+    [
+        format!("片道{bps} 合計{} bps", 2 * bps),
+        format!("{start}{}/{} {rssi}dBm 往復{rtt}ms", report.ok, report.sent),
+    ]
+}
+
+/// Where a tap counts for the button, a little beyond its edges.
+pub fn button_area(size: Size) -> Rectangle {
+    let (x, y, w, h) = Layout::new(size, false).button;
+    Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)).offset(12)
 }
 
 fn label(state: State) -> (&'static str, Rgb565) {
@@ -348,6 +421,7 @@ impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::bench::Report;
     use super::super::frame::{Kind, Packet, Rx};
     use super::*;
 
@@ -366,7 +440,7 @@ mod tests {
     }
 
     fn view(usb: Usb, sd: Sd, link: &Link, now: u64) -> View {
-        View::new(usb, sd, link, &Input::default(), now)
+        View::new(usb, sd, link, &Bench::new(3, 0), &Input::default(), now)
     }
 
     /// A blank screen that only knows what was drawn outside it or `area`.
@@ -480,7 +554,7 @@ mod tests {
             let all = Rectangle::new(Point::zero(), size);
             for input in [Input::default(), typed("hello")] {
                 let mut d = Checked { size, area: all, ink: 0 };
-                View::new(Usb::Connected, Sd::Missing, &link, &input, 0).draw(&mut d);
+                View::new(Usb::Connected, Sd::Missing, &link, &Bench::new(3, 0), &input, 0).draw(&mut d);
                 assert!(d.ink > 0);
             }
             for s in ["a", &"x".repeat(120)] {
@@ -492,9 +566,42 @@ mod tests {
     }
 
     #[test]
+    fn throughput_test_fits() {
+        let report = Report { end: End::Done, sent: 6, ok: 6, elapsed_ms: 18_144, rssi: Some(-110), rtt_ms: Some(3024) };
+        assert_eq!(bench_lines(Shown::Idle(Some(report))), ["片道521 合計1042 bps", "6/6 -110dBm 往復3024ms"]);
+        let nothing = Report { ok: 0, rssi: None, rtt_ms: None, ..report };
+        let shown = [
+            Shown::Idle(None),
+            Shown::Starting,
+            Shown::Running { over: 6, ok: 6 },
+            Shown::Idle(Some(report)),
+            Shown::Idle(Some(nothing)),
+            Shown::Idle(Some(Report { end: End::Cancelled, ..report })),
+            Shown::Idle(Some(Report { end: End::Failed, sent: 0, ..nothing })),
+        ];
+        let mut link = answered();
+        for chat in [false, true] {
+            if chat {
+                (0..12).for_each(|_| link.say("あ".repeat(40), 0));
+            }
+            for (size, bench) in [Size::new(1280, 720), Size::new(720, 1280)].iter().flat_map(|s| shown.map(|b| (*s, b))) {
+                for s in bench_lines(bench).iter().map(String::as_str).chain(["速度測定", "中止", KEY_HINT]) {
+                    assert_eq!(printable(s.as_bytes()), s);
+                }
+                let mut d = Checked { size, area: Rectangle::new(Point::zero(), size), ink: 0 };
+                View { bench, ..view(Usb::Connected, Sd::Missing, &link, 0) }.draw(&mut d);
+                let l = Layout::new(size, chat);
+                assert!(l.rest + 2 * LINE_H <= l.bench.1 && l.bench.1 <= l.button.1);
+                let b = l.button;
+                assert!(button_area(size).contains(Point::new(b.0 + b.2 / 2, b.1 + b.3 / 2)));
+            }
+        }
+    }
+
+    #[test]
     fn typing_changes_only_the_input_line() {
         let link = answered();
-        let v = |s: &str| View::new(Usb::Connected, Sd::Missing, &link, &typed(s), 0);
+        let v = |s: &str| View::new(Usb::Connected, Sd::Missing, &link, &Bench::new(3, 0), &typed(s), 0);
         assert!(v("a") == v("ab") && v("") != v("a"));
     }
 

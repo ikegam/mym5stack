@@ -151,8 +151,13 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   sent up to 4 times until home confirms: 送信中, then 届いた or 失敗.
   Messages from home appear with or without the keyboard. Every message is
   also a row in `notes-NNNN.csv` on the card, delivered or not.
-- Preview the screen with
-  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost] [portrait] [chat] [input]`.
+- Throughput test (not run on hardware yet): tap 速度測定, or press Enter while
+  no line is being typed. Six 197-byte packets go home and back, about 20 s,
+  while pings and messages wait. The result is the payload rate each way and in
+  both together, the echoes that came, their RSSI and the round trip, and a row
+  in `bench-NNNN.csv`. Tap again to cancel. Needs a `home.rb` that knows it.
+- Preview the screen with `cd common && cargo run --example lora_preview --
+  out.ppm [empty|data|ok|lost] [portrait] [chat] [input] [running|result]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 
