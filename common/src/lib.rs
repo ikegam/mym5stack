@@ -9,6 +9,7 @@ pub mod dns;
 pub mod fb;
 pub mod japan_map;
 pub mod llm;
+pub mod lora;
 pub mod names;
 #[cfg(feature = "news")]
 pub mod news;
