@@ -27,7 +27,7 @@ use esp_idf_svc::sys;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
-use m5_common::lora::frame::Decoder;
+use m5_common::lora::frame::{Decoder, Rx};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::range::hex;
@@ -56,6 +56,34 @@ const CONFIG: Config = Config::range_test(SELF as u16);
 /// The main loop's pace while nothing arrives.
 const LOOP_MS: u32 = 30;
 const TILT_EVERY_MS: u64 = 100;
+
+/// Throughput test, driven by `bench.rb` at home. "LBE..." is sent back as it
+/// came; "LBS", count, size asks for that many packets "LBD", index, filler.
+/// Pings and messages pause until nothing of it has come for a while.
+#[derive(Default)]
+struct Bench {
+    queue: std::collections::VecDeque<Vec<u8>>,
+    until: u64,
+}
+
+const BENCH_PAUSE_MS: u64 = 4000;
+
+impl Bench {
+    fn receive(&mut self, data: &[u8], now: u64) {
+        match data {
+            [b'L', b'B', b'E', ..] => self.queue.push_back(data.to_vec()),
+            [b'L', b'B', b'S', count, size] => {
+                for i in 0..*count {
+                    let mut p = vec![b'L', b'B', b'D', i];
+                    p.resize((*size as usize).clamp(4, 197), i ^ 0x55);
+                    self.queue.push_back(p);
+                }
+            }
+            _ => return,
+        }
+        self.until = now + BENCH_PAUSE_MS;
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
@@ -111,6 +139,7 @@ fn main() -> anyhow::Result<()> {
     let mut shown: Option<(View, Turn)> = None;
     let mut shown_input = Input::default();
     let mut last_usb = None;
+    let mut bench = Bench::default();
     loop {
         let usb = modem.as_ref().map_or(Usb::Failed, |m| usb_state(m.transport().state()));
         if last_usb != Some(usb) {
@@ -174,7 +203,21 @@ fn main() -> anyhow::Result<()> {
             continue;
         };
         let mut rows: Vec<Row> = Vec::new();
-        if let Some(tx) = link.next(now(), usb == Usb::Connected) {
+        if let Some(packet) = bench.queue.front() {
+            match modem.send(now(), Target::Address { address: HOME as u16, channel: CONFIG.channel }, packet) {
+                Ok(_) => {
+                    bench.queue.pop_front();
+                    bench.until = now() + BENCH_PAUSE_MS;
+                }
+                Err(Error::Busy { .. }) => {} // the packet before is still going out
+                Err(e) => {
+                    log::warn!("bench: {e}");
+                    bench.queue.clear();
+                }
+            }
+        }
+        let benching = now() < bench.until;
+        if let Some(tx) = (!benching).then(|| link.next(now(), usb == Usb::Connected)).flatten() {
             let packet = tx.encode();
             // Everyone may listen to pings, to see where they still arrive. Only
             // home answers, as they carry its address.
@@ -200,11 +243,16 @@ fn main() -> anyhow::Result<()> {
         }
 
         // Everything that arrived before this is taken in before the timeout.
-        modem.wait(LOOP_MS);
+        modem.wait(if benching { 2 } else { LOOP_MS });
         let checked = now();
         loop {
             match modem.poll(checked) {
                 Ok(Some(Event::Received { at_ms, item })) => {
+                    // The RSSI byte comes last.
+                    if let Rx::Raw(raw) = &item {
+                        let data = &raw[..raw.len().saturating_sub(1)];
+                        bench.receive(data, now());
+                    }
                     let (answered, line) = link.receive(item, at_ms);
                     log::info!("{line}");
                     rows.extend(answered);
