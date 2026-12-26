@@ -8,6 +8,9 @@
 //! With the Tab5 Keyboard, typed messages go home, and to a CSV of their own.
 //! Messages from home are shown with or without it.
 //!
+//! On the IP network over LoRa it is 10.220.0.N, N being its address: it answers
+//! pings, and shows text sent to UDP port 5000.
+//!
 //! A button on the screen, or Enter, measures the throughput to home and back.
 
 #[allow(dead_code)]
@@ -33,9 +36,10 @@ use m5_common::lora::bench::Bench;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
-use m5_common::lora::frame::{Decoder, Rx};
+use m5_common::lora::frame::{split_rssi, Decoder, Rx};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
+use m5_common::lora::net::{Host, Taken};
 use m5_common::lora::range::hex;
 use m5_common::lora::screen::{button_area, draw_input, input_area, Sd, Usb, View};
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
@@ -126,6 +130,7 @@ fn main() -> anyhow::Result<()> {
     let mut shown_input = Input::default();
     let mut last_usb = None;
     let mut bench = Bench::new(SELF, unsafe { sys::esp_random() } as u16);
+    let mut host = Host::new(&CONFIG, unsafe { sys::esp_random() } as u8);
     loop {
         let usb = modem.as_ref().map_or(Usb::Failed, |m| usb_state(m.transport().state()));
         if last_usb != Some(usb) {
@@ -226,7 +231,24 @@ fn main() -> anyhow::Result<()> {
         let mut rows: Vec<Row> = Vec::new();
         let benching = bench.busy(now());
         let hold = usb == Usb::Connected && (benching || bench.starting());
-        if let Some(tx) = (!hold).then(|| link.next(now(), usb == Usb::Connected)).flatten() {
+        if benching || usb != Usb::Connected {
+            host.drop_answer();
+        }
+        if let Some((to, piece)) = host.packet(now()).filter(|_| !link.waiting(now())) {
+            match modem.send(now(), Target::Address { address: to as u16, channel: CONFIG.channel }, piece) {
+                Ok(us) => {
+                    log::info!("tx IP to={to} len={}", piece.len());
+                    link.ip_sent(now(), us as u64 / 1000);
+                    host.sent();
+                }
+                Err(Error::Busy { .. }) => {} // the piece before is still going out
+                Err(e) => {
+                    log::warn!("tx IP: {e}");
+                    host.drop_answer();
+                }
+            }
+        }
+        if let Some(tx) = (!hold && !host.busy()).then(|| link.next(now(), usb == Usb::Connected)).flatten() {
             let packet = tx.encode();
             // Everyone may listen to pings, to see where they still arrive. Only
             // home answers, as they carry its address.
@@ -259,6 +281,24 @@ fn main() -> anyhow::Result<()> {
                 Ok(Some(Event::Received { at_ms, item })) => {
                     if matches!(&item, Rx::Raw(raw) if bench.receive(raw, at_ms)) {
                         continue;
+                    }
+                    if let Rx::Raw(raw) = &item {
+                        let (data, rssi) = split_rssi(raw);
+                        let taken = host.receive(data, at_ms);
+                        if taken != Taken::Other {
+                            log::info!("rx IP len={} rssi={rssi:?} {taken:?}", data.len());
+                        }
+                        match taken {
+                            Taken::Other => {}
+                            Taken::More => {
+                                link.ip_begun(at_ms);
+                                continue;
+                            }
+                            Taken::Done(text) => {
+                                link.ip_done(text, at_ms);
+                                continue;
+                            }
+                        }
                     }
                     let (answered, line) = link.receive(item, at_ms);
                     log::info!("{line}");

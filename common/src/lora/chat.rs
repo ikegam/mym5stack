@@ -77,6 +77,11 @@ impl Chat {
         self.add(text, State::Queued);
     }
 
+    /// Shows a message that came some other way than through this protocol.
+    pub fn show(&mut self, text: String) {
+        self.add(text, State::Received);
+    }
+
     fn add(&mut self, text: String, state: State) {
         self.messages.push_back(Message { text, state });
         while self.messages.len() > KEEP {

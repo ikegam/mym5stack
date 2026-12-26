@@ -70,6 +70,11 @@ impl Range {
         now >= *self.next_ping.get_or_insert(now + FIRST_PING_MS)
     }
 
+    /// Makes the next ping due now if it would be within `ms`.
+    pub fn hurry(&mut self, now: u64, ms: u64) {
+        self.next_ping = self.next_ping.map(|t| if t <= now + ms { t.min(now) } else { t });
+    }
+
     /// Answered and total among the last pings.
     pub fn delivery(&self) -> (usize, usize) {
         (self.recent.iter().filter(|&&ok| ok).count(), self.recent.len())

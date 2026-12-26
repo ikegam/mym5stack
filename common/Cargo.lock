@@ -33,7 +33,7 @@ dependencies = [
 [[package]]
 name = "e220"
 version = "0.1.0"
-source = "git+https://github.com/ikegam/lora-e220.git?rev=ea3233e670b20c1e8391cd441785f4e88f402fca#ea3233e670b20c1e8391cd441785f4e88f402fca"
+source = "git+https://github.com/ikegam/lora-e220.git?rev=172ce275b0289234c0877c2fb9574a0f9940c7a3#172ce275b0289234c0877c2fb9574a0f9940c7a3"
 
 [[package]]
 name = "embedded-graphics"

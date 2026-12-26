@@ -18,6 +18,14 @@ use super::range::Range;
 const ACK_QUIET_MS: u64 = 600;
 /// After the dongle gets power, its LoRa module needs a moment to start.
 const START_MS: u64 = 1000;
+/// After a piece of an IP packet: the next one, as long as they can be, is in
+/// by then.
+const MORE_MS: u64 = 1800;
+/// Between an IP answer and the next thing sent.
+const ANSWERED_MS: u64 = 100;
+/// A ping due this soon after an IP answer goes out right away. Later, it would
+/// often meet the other side's next packet.
+const EARLY_MS: u64 = 3000;
 /// Pause after the dongle refused a message.
 const REFUSED_MS: u64 = 1000;
 /// Before trying again on a busy channel: at least this, and at most as much
@@ -77,6 +85,8 @@ pub struct Link {
     acks: VecDeque<(u16, Option<i16>)>,
     ready: Option<u64>,
     quiet_until: u64,
+    /// Nothing new until then, because of IP packets.
+    held_until: u64,
     unsure: Option<Unsure>,
     ask: Ask,
     /// When something last came in.
@@ -98,6 +108,7 @@ impl Link {
             acks: VecDeque::new(),
             ready: None,
             quiet_until: 0,
+            held_until: 0,
             unsure: None,
             ask: Ask::No,
             heard: None,
@@ -130,7 +141,7 @@ impl Link {
             return None;
         }
         let ready = *self.ready.get_or_insert(now + START_MS);
-        if self.range.waiting() || self.chat.waiting() || now < self.quiet_until || self.ask != Ask::No {
+        if self.waiting(now) || now < self.held_until {
             return None;
         }
         if self.acks.is_empty() && !self.range.due(now) && (now < ready || !self.chat.due()) {
@@ -159,10 +170,40 @@ impl Link {
         Some(Tx::Text(text))
     }
 
+    /// Whether an answer, also the dongle's, may still come. Sending would
+    /// lose it.
+    pub fn waiting(&self, now: u64) -> bool {
+        self.range.waiting() || self.chat.waiting() || now < self.quiet_until || self.ask != Ask::No
+    }
+
+    /// Part of an IP packet came in, and the rest will follow.
+    pub fn ip_begun(&mut self, now: u64) {
+        self.heard = Some(now);
+        self.held_until = now + MORE_MS;
+    }
+
+    /// An IP packet is complete. The text of a message in it is shown.
+    pub fn ip_done(&mut self, text: Option<String>, now: u64) {
+        self.heard = Some(now);
+        self.held_until = 0;
+        if let Some(text) = text {
+            self.note(&text, false, now);
+            self.chat.show(text);
+        }
+    }
+
+    /// An IP answer, or a part of it, is on the air for `air_ms`. If it didn't because of a busy
+    /// channel, that says nothing about the next ping.
+    pub fn ip_sent(&mut self, now: u64, air_ms: u64) {
+        self.held_until = now + air_ms + ANSWERED_MS;
+        self.range.hurry(self.held_until, EARLY_MS);
+        self.resume();
+    }
+
     /// Instead of `next`, before a throughput test: whether everything has
     /// been answered and settled. May want the status first.
     pub fn pause(&mut self, now: u64) -> bool {
-        if self.range.waiting() || self.chat.waiting() || now < self.quiet_until || self.ask != Ask::No {
+        if self.waiting(now) || now < self.held_until {
             return false;
         }
         if self.unsure.is_some() {
@@ -421,5 +462,32 @@ mod tests {
         // An answer makes the question unnecessary.
         l.receive(answer(Kind::Ack, 500), 6000);
         assert!(matches!(l.next(6000, true), Some(Tx::Ping(_))));
+    }
+
+    #[test]
+    fn ip_packets_hold_back_pings_and_show_their_text() {
+        let mut l = Link::new(3, 1, 500);
+        assert_eq!(next(&mut l, 0, true), None);
+        l.ip_begun(900);
+        assert_eq!(next(&mut l, 1000, true), None);
+        assert!(!l.waiting(1000)); // so an answer may go out
+        l.ip_done(Some("from a program".into()), 1100);
+        assert_eq!(l.chat.messages().next().unwrap().state, State::Received);
+        assert_eq!((l.notes.len(), l.notes[0].sent), (1, false));
+        l.ip_sent(1200, 800);
+        assert_eq!(next(&mut l, 2000, true), None);
+        // The dongle is asked first, to forget about the answer.
+        assert_eq!(l.next(3000, true), None);
+        assert!(l.wants_status());
+        assert!(matches!(next(&mut l, 3000, true), Some(Tx::Ping(_))));
+        assert!(l.waiting(3100));
+        // If the rest never comes, pings go on.
+        l.receive(answer(Kind::Pong, 1), 3700);
+        l.ip_begun(5000);
+        assert!(matches!(next(&mut l, 8000, true), Some(Tx::Ping(_))));
+        // After an answer, the ping due at 13000 comes early.
+        l.receive(answer(Kind::Pong, 2), 8700);
+        l.ip_sent(9500, 800);
+        assert!(matches!(next(&mut l, 10_400, true), Some(Tx::Ping(_))));
     }
 }

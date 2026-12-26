@@ -25,7 +25,8 @@ static const char *TAG = "lora_serial";
 
 /* Over 0.3 s of data at 115200 baud, for when the reader is busy drawing. */
 #define RX_BUFFER       4096
-#define IN_TRANSFER     512
+/* One USB packet of the CH340, see __wrap_usb_host_transfer_submit. */
+#define IN_TRANSFER     32
 #define OUT_TRANSFER    256
 #define OPEN_WAIT_MS    500
 #define RETRY_MS        500
@@ -44,6 +45,21 @@ static _Atomic(cdc_acm_dev_hdl_t) dongle;
 static atomic_bool lost;
 /* DEVICE_ID of what is plugged in, 0 = nothing. */
 static atomic_uint attached;
+
+/* A receive transfer ends when it is full or with a USB packet that isn't.
+ * After a multiple of 32 bytes the CH340 sends no such packet, so a radio
+ * packet of that size would be stuck until something else arrives. One USB
+ * packet per transfer avoids that, but the CDC driver goes back to the size of
+ * the allocated buffer, which is rounded up to a cache line: hence this, in
+ * between by the linker's --wrap. The dongle is the only USB device in use. */
+esp_err_t __real_usb_host_transfer_submit(usb_transfer_t *transfer);
+esp_err_t __wrap_usb_host_transfer_submit(usb_transfer_t *transfer)
+{
+    if ((transfer->bEndpointAddress & 0x80) && transfer->num_bytes > IN_TRANSFER) {
+        transfer->num_bytes = IN_TRANSFER;
+    }
+    return __real_usb_host_transfer_submit(transfer);
+}
 
 static void usb_lib_task(void *arg)
 {
