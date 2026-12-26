@@ -1,4 +1,4 @@
-//! State of a range test on the portable side: when to ping, which pings
+//! State of a range test on the portable side, which runs only when wanted: when to ping, which pings
 //! were answered, what else was heard. All times are ms since power-on.
 
 use std::collections::VecDeque;
@@ -25,6 +25,8 @@ pub struct Other {
 pub struct Range {
     me: u8,
     home: u8,
+    /// Whether pings go out by themselves.
+    running: bool,
     next_ping: Option<u64>,
     seq: u16,
     /// The ping being waited for: number and when it was sent.
@@ -47,6 +49,7 @@ impl Range {
         Self {
             me,
             home,
+            running: true,
             next_ping: None,
             seq: 0,
             pending: None,
@@ -60,6 +63,25 @@ impl Range {
         }
     }
 
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Starts a new test, or stops it.
+    pub fn run(&mut self, running: bool) {
+        self.running = running;
+        self.next_ping = None;
+        if running {
+            self.recent.clear();
+            (self.last, self.lost_in_a_row) = (None, 0);
+        }
+    }
+
+    /// A single ping, for the time in the answer.
+    pub fn once(&mut self, now: u64) {
+        self.next_ping = self.next_ping.or(Some(now));
+    }
+
     /// Whether an answer may still come.
     pub fn waiting(&self) -> bool {
         self.pending.is_some() && !self.expired
@@ -67,7 +89,10 @@ impl Range {
 
     /// Whether it is time for a ping.
     pub fn due(&mut self, now: u64) -> bool {
-        now >= *self.next_ping.get_or_insert(now + FIRST_PING_MS)
+        if self.running {
+            self.next_ping.get_or_insert(now + FIRST_PING_MS);
+        }
+        self.next_ping.is_some_and(|t| now >= t)
     }
 
     /// Makes the next ping due now if it would be within `ms`.
@@ -92,7 +117,7 @@ impl Range {
         }
         let due = self.next_ping.unwrap_or(now);
         // Keeps the rhythm, but doesn't catch up after a long pause.
-        self.next_ping = Some((due + PING_EVERY_MS).max(now + TIMEOUT_MS));
+        self.next_ping = self.running.then_some((due + PING_EVERY_MS).max(now + TIMEOUT_MS));
         self.seq = self.seq.wrapping_add(1);
         self.pending = Some((self.seq, now));
         self.expired = false;
@@ -319,6 +344,22 @@ mod tests {
         r.not_sent();
         assert_eq!(lose(&mut r, 20_000), None);
         assert_eq!(r.delivery(), (0, 0));
+    }
+
+    #[test]
+    fn stopped_and_started_again() {
+        let mut r = started();
+        r.run(false);
+        lose(&mut r, 9000);
+        assert!((9000..99_000).all(|now| r.ping(now, true).is_none()));
+        r.once(99_000);
+        assert_eq!(r.ping(99_000, true).unwrap().seq, 2);
+        lose(&mut r, 102_000);
+        assert_eq!(r.ping(200_000, true), None);
+        r.run(true);
+        assert_eq!((r.delivery(), r.lost_in_a_row, r.last), ((0, 0), 0, None));
+        assert_eq!(r.ping(200_000, true), None);
+        assert_eq!(r.ping(201_000, true).unwrap().seq, 3);
     }
 
     #[test]

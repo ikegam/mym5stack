@@ -1,6 +1,6 @@
-//! Text messages to and from home. Typed ones wait in a queue until home has
-//! confirmed them, and go out when home can be heard. `link` decides when
-//! something may be sent.
+//! Text messages to and from one other station, called home here. Typed ones
+//! wait in a queue until it has confirmed them, and go out when it can be heard.
+//! `link` has one `Chat` for each station and decides when something may be sent.
 //!
 //! They go by CoAP to the program at home. If home answers pings but not CoAP
 //! (a firewall, or no `lora0` there), they go as the older text packets, which
@@ -91,6 +91,10 @@ pub struct Chat {
     mid: u16,
     random: u32,
     unsaved: (bool, bool),
+    /// How often in a row it was heard, but didn't take a message by CoAP.
+    failures: u32,
+    /// Received and not looked at yet.
+    pub unread: u32,
 }
 
 impl Chat {
@@ -115,7 +119,19 @@ impl Chat {
             mid: (seed >> 8) as u16,
             random: seed,
             unsaved: (false, false),
+            failures: 0,
+            unread: 0,
         }
+    }
+
+    /// The address of the other station.
+    pub fn peer(&self) -> u8 {
+        self.home
+    }
+
+    /// Whether it seems to have no program that takes messages.
+    pub fn no_service(&self) -> bool {
+        self.failures > 0
     }
 
     /// Continues with what an earlier run has saved.
@@ -162,6 +178,7 @@ impl Chat {
 
     /// Shows a message that came some other way than through this.
     pub fn show(&mut self, text: String) {
+        self.unread += 1;
         self.add(None, text, State::Received);
     }
 
@@ -306,7 +323,10 @@ impl Chat {
             }
             Some(Attempt::Coap(e)) if e.dead(now) => {
                 self.coap_works = false;
-                self.give_up(now);
+                // It may answer pings and never take this: less and less often.
+                let pause = if self.failures == 0 { 0 } else { PAUSE_MS << self.failures.min(5) };
+                self.failures += 1;
+                self.give_up(now + pause.min(OLD_WAY_MS));
             }
             Some(Attempt::Old { tries: TRIES.., .. }) => {
                 self.old_until = None;
@@ -330,6 +350,7 @@ impl Chat {
         self.attempt = None;
         self.answer_until = None;
         self.gave_up = None;
+        self.failures = 0;
     }
 
     /// Takes the confirmation of an old packet, even a late one; false if it

@@ -10,6 +10,7 @@ pub mod bench;
 pub mod chat;
 pub mod clock;
 pub mod csv;
+pub mod hosts;
 pub mod input;
 pub mod link;
 pub mod net;

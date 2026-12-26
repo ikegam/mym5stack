@@ -109,17 +109,27 @@ make fwup BOARD=paper APP=sketch
   preview both screens with
   `cd common && cargo run --example sketch_preview -- tab5.ppm paper.pgm`.
 
-## LoRa range test (Tab5, USB-A dongle)
+## LoRa network and range test (Tab5, USB-A dongle)
 
 Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
-port. Every 5 s it pings the dongle at home, which answers with a pong (a
-separate program on a PC). The screen shows a huge OK or LOST (no answer in
-2 s), the RSSI at both ends, the deliveries out of the last 20 pings, losses in
-a row, and the microSD and clock state. No WiFi.
+port. The Tab5 is then 10.220.0.3 on the IP network over LoRa. No WiFi. Three
+pages, chosen at the bottom:
 
-Typed messages go home by CoAP and wait on the card (`outbox.txt`, up to 32)
-until home has them, also over a restart. On the IP network over LoRa, the Tab5
-is `coap://10.220.0.3` with `/msg` (POST text) and `/status`.
+- **ネットワーク**: every station, whether it is there (オンライン), away (不在) or
+  not heard yet (未確認), its RSSI and round trip, and what happened lately. A
+  station that is away is nothing unusual and shown in grey; red is only for
+  this device's own faults. It pings each station every 30 s (60 s while away),
+  or when ping is tapped. Unknown stations are added when they are heard.
+- **メッセージ**: with the station chosen at the top, typed on the Tab5 Keyboard or
+  picked from four phrases. They go by CoAP and wait on the card
+  (`outbox.txt`, `outbox-N.txt` for others than home, up to 32 each) until that
+  station has them, also over a restart. A computer needs `e220 home` to take them.
+- **距離試験**: only while switched on, pings home every 5 s and logs each. Home
+  needs `e220 home`. Shows a huge OK or 返事なし (no answer in 2 s), the RSSI at
+  both ends, the deliveries out of the last 20 pings and misses in a row.
+
+Others reach it by `ping`, `coap://10.220.0.3` with `/msg` (POST text) and
+`/status`, and text to UDP port 5000.
 
 ```sh
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
@@ -133,6 +143,7 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   `cd common && cargo add e220 --path path/to/lora-e220/e220 --no-default-features`
 - `LORA_SELF` is the address of the dongle in the Tab5, `LORA_HOME` the one at
   home (0 to 255; also read from `.env`; default 3 and 1).
+- `LORA_HOSTS` names the stations (default `1=lager,2=session,3=tab5`).
 - The dongle must already be set to 115200 8N1, SF9/125 kHz, fixed addressing
   and RSSI byte on, channel 0, Strict Mode (registers 0x00 to 0x05 =
   `00 <address> F0 21 00 C3`, 0x09 = `6C`, 0x0A = `60`), with both DIP switches ON (normal mode).
@@ -141,7 +152,7 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   It has the result `busy` in the CSV and doesn't count as lost.
 - Insert a FAT32 microSD card before power-on. Each boot starts a new
   `lora-NNNN.csv`, one row per ping, written out at once. Without a card the
-  test still runs, under a red "SDなし" line. A ping that never reached the
+  test still runs, with a "SDなし" line. A ping that never reached the
   dongle, or was out when it was unplugged, gets no row.
 - The clock comes from the pongs. Until the first one, rows have
   `time_synced` = 0 and the RTC's time (or, if that was never set, the time
@@ -151,19 +162,17 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   the keyboard's landscape.
 - Packets from other programs are shown at the bottom, with their RSSI. The
   packet formats are described in the crate's `src/protocol.rs`.
-- Text messages (not run on hardware yet): with the Tab5 Keyboard attached,
-  just type. Enter sends the line home, Backspace edits, Esc cancels, Tab
+- Text messages: with the Tab5 Keyboard attached,
+  just type. Enter sends the line to the chosen station, Backspace edits, Esc cancels, Tab
   switches between ASCII and romaji-to-hiragana. Up to 120 bytes (40 kana),
-  sent up to 4 times until home confirms: 送信中, then 届いた or 失敗.
-  Messages from home appear with or without the keyboard. Every message is
+  待ち, 送信中, then 届いた or 失敗. Messages from others appear with or without the keyboard. Every message is
   also a row in `notes-NNNN.csv` on the card, delivered or not.
-- Throughput test (not run on hardware yet): tap 速度測定, or press Enter while
-  no line is being typed. Six 197-byte packets go home and back, about 20 s,
+- Throughput test (not run on hardware yet): tap 速度測定, or press Enter on that page. Six 197-byte packets go home and back, about 20 s,
   while pings and messages wait. The result is the payload rate each way and in
   both together, the echoes that came, their RSSI and the round trip, and a row
   in `bench-NNNN.csv`. Tap again to cancel. Needs a `home.rb` that knows it.
 - Preview the screen with `cd common && cargo run --example lora_preview --
-  out.ppm [empty|data|ok|lost] [portrait] [chat] [input] [running|result]`.
+  out.ppm [empty|many] [portrait] [chat [lager]] [input] [range [stopped|lost] [running|result]]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 

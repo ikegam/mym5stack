@@ -167,6 +167,12 @@ and driver sources.
   must never be sent back.
 - Otherwise `lora::link::Link` decides everything that is sent: one packet at a time,
   none while an answer may come. Don't write to the dongle around it.
+- `lora::hosts::Hosts` decides when to ping by IP (ICMP); such a ping goes out
+  only while `Link::idle`. `Link` has one `Chat` per station, home's first.
+  The range test's own pings are off until started, but for one that asks home
+  for the time.
+- `screen::View::buttons` is the one list of what can be tapped, for drawing
+  and for `tapped`.
 - Typing redraws only the input line (`draw_input`, `Lcd::blit_area`); a full
   redraw per key would copy the whole frame buffer.
 - Keyboard keys in the LoRa app: Esc, Tab and Backspace are assumed to arrive

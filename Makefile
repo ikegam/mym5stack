@@ -10,7 +10,8 @@
 -include .env
 export WIFI_SSID WIFI_PASS
 # E220 addresses for APP=lora_range: this dongle's own, and the one at home
-export LORA_SELF LORA_HOME
+# LORA_HOSTS names the stations, such as 1=lager,2=session,3=tab5
+export LORA_SELF LORA_HOME LORA_HOSTS
 
 # espup / espflash / ldproxy live here after `make setup`
 export PATH := $(HOME)/.cargo/bin:$(PATH)

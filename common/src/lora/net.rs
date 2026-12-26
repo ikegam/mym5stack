@@ -27,8 +27,12 @@ pub enum Taken {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Got {
+    /// It asked with a ping, which is being answered.
+    Pinged(u8),
+    /// The answer to our ping with this number.
+    Pong(u8, u16),
     /// Text to port 5000.
-    Text(String),
+    Text(u8, String),
     /// A CoAP message from this station, already confirmed. May be a repeat.
     Post(u8, Post),
     /// A CoAP request that brought no message.
@@ -44,6 +48,30 @@ pub fn request(me: u8, home: u8, id: u8, coap: &[u8]) -> Vec<u8> {
     ip::split(&packet, me, id, RADIO_MAX).and_then(|p| p.into_iter().next()).unwrap_or_default()
 }
 
+const ICMP: u8 = 1;
+
+/// A ping without contents, to spare the air.
+fn echo_request(me: u8, to: u8, id: [u8; 2], seq: u16) -> [u8; 28] {
+    fn checksum(b: &[u8]) -> [u8; 2] {
+        let sum: u32 = b.chunks(2).map(|w| u16::from_be_bytes([w[0], w[1]]) as u32).sum();
+        let sum = (sum & 0xFFFF) + (sum >> 16);
+        (!((sum & 0xFFFF) + (sum >> 16)) as u16).to_be_bytes()
+    }
+    let mut p = [0; 28];
+    p[..10].copy_from_slice(&[0x45, 0, 0, 28, 0, 0, 0x40, 0, 64, ICMP]);
+    for (at, n) in [(12, me), (16, to)] {
+        p[at..at + 3].copy_from_slice(&NET);
+        p[at + 3] = n;
+    }
+    p[20] = 8;
+    p[24..26].copy_from_slice(&id);
+    p[26..].copy_from_slice(&seq.to_be_bytes());
+    let (ip, icmp) = (checksum(&p[..20]), checksum(&p[20..]));
+    p[10..12].copy_from_slice(&ip);
+    p[22..24].copy_from_slice(&icmp);
+    p
+}
+
 pub struct Host {
     filter: Filter,
     assembler: Assembler,
@@ -53,6 +81,10 @@ pub struct Host {
     id: u8,
     /// Radio packets of the answer, and for whom.
     out: VecDeque<(u8, Vec<u8>)>,
+    /// Whether that is a ping of ours instead.
+    pinging: bool,
+    /// Marks our pings.
+    echo_id: [u8; 2],
     send_at: u64,
 }
 
@@ -66,6 +98,8 @@ impl Host {
             max: config.max_payload(config.channel),
             id,
             out: VecDeque::new(),
+            pinging: false,
+            echo_id: [b'T', id],
             send_at: 0,
         }
     }
@@ -84,7 +118,10 @@ impl Host {
         }
         if let Some(reply) = ip::echo_reply(&packet) {
             self.answer(from, &reply, now);
-            return Taken::Done(None);
+            return Taken::Done(Some(Got::Pinged(from)));
+        }
+        if let Some(seq) = self.echo_answer(&packet) {
+            return Taken::Done(Some(Got::Pong(from, seq)));
         }
         let Some(d) = ip::datagram(&packet) else { return Taken::Done(None) };
         if d.destination.1 == coap::PORT {
@@ -107,7 +144,29 @@ impl Host {
                 self.answer(from, &p, now);
             }
         }
-        Taken::Done(text.map(Got::Text))
+        Taken::Done(text.map(|t| Got::Text(from, t)))
+    }
+
+    /// The number of our ping that `packet` answers. The filter has checked the
+    /// addresses, and the radio packet's CRC the rest.
+    fn echo_answer(&self, packet: &[u8]) -> Option<u16> {
+        let header = (*packet.first()? & 0xF) as usize * 4;
+        let &[0, 0, _, _, a, b, hi, lo, ..] = packet.get(header..)? else { return None };
+        (packet[9] == ICMP && [a, b] == self.echo_id).then_some(u16::from_be_bytes([hi, lo]))
+    }
+
+    /// Sends a ping, if there is nothing else to send.
+    pub fn ping(&mut self, to: u8, seq: u16, now: u64) {
+        if !self.busy() {
+            let packet = echo_request(self.filter.me, to, self.echo_id, seq);
+            self.answer(to, &packet, now);
+            (self.pinging, self.send_at) = (true, now);
+        }
+    }
+
+    /// Whether what is to be sent is a ping of ours.
+    pub fn pinging(&self) -> bool {
+        self.busy() && self.pinging
     }
 
     /// An answer that is still waiting is out of date by now.
@@ -116,6 +175,7 @@ impl Host {
         let pieces = ip::split(packet, self.filter.me, self.id, self.max).unwrap_or_default();
         self.out = pieces.into_iter().map(|p| (to, p)).collect();
         self.send_at = now + GAP_MS;
+        self.pinging = false;
     }
 
     /// Whether an answer is to be sent.
@@ -176,7 +236,7 @@ mod tests {
     fn text_is_shown_and_confirmed() {
         let mut h = host();
         let p = ip::udp_packet(PC, ME, "こんにちは\x1b[2J\n".as_bytes()).unwrap();
-        assert_eq!(give(&mut h, &p), Taken::Done(Some(Got::Text("こんにちは [2J".into()))));
+        assert_eq!(give(&mut h, &p), Taken::Done(Some(Got::Text(1, "こんにちは [2J".into()))));
         assert_eq!(h.packet(100), None); // a moment for the other modem
         let a = answer(&mut h).unwrap();
         let d = ip::datagram(&a).unwrap();
@@ -221,11 +281,34 @@ mod tests {
         assert_eq!((d.source, d.destination, d.data), (me, home, &longest.request(9)[..]));
     }
 
+    /// Asked and answered by the same code that answers the computers.
+    #[test]
+    fn pings_both_ways() {
+        let (mut h, mut other) = (host(), Host::new(&Config::range_test(1), 9));
+        h.ping(1, 0x1234, 0);
+        assert!(h.pinging());
+        let (to, p) = h.packet(0).unwrap();
+        assert_eq!((to, p.len()), (1, 28 + ip::OVERHEAD));
+        let p = p.to_vec();
+        h.sent();
+        assert!(!h.pinging());
+        assert_eq!(other.receive(&p, 0, String::new), Taken::Done(Some(Got::Pinged(3))));
+        assert!(!other.pinging());
+        let back = other.packet(GAP_MS).unwrap().1.to_vec();
+        assert_eq!(h.receive(&back, 0, String::new), Taken::Done(Some(Got::Pong(1, 0x1234))));
+        // Not ours.
+        assert_eq!(Host::new(&Config::range_test(3), 8).receive(&back, 0, String::new), Taken::Done(None));
+        // An answer goes first.
+        h.receive(&ip::split(&ip::udp_packet(PC, ME, b"a").unwrap(), 1, 9, 197).unwrap()[0], 0, String::new);
+        h.ping(1, 1, 0);
+        assert!(h.busy() && !h.pinging());
+    }
+
     #[test]
     fn some_get_no_answer() {
         let mut h = host();
         let from_port_5000 = ip::udp_packet((PC.0, PORT), ME, b"a").unwrap();
-        assert_eq!(give(&mut h, &from_port_5000), Taken::Done(Some(Got::Text("a".into()))));
+        assert_eq!(give(&mut h, &from_port_5000), Taken::Done(Some(Got::Text(1, "a".into()))));
         assert!(!h.busy());
         let mut damaged = ip::udp_packet(PC, ME, b"a").unwrap();
         *damaged.last_mut().unwrap() ^= 1;

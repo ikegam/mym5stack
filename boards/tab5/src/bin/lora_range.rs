@@ -1,18 +1,18 @@
-//! LoRa range test, portable side: an E220 dongle on the Tab5's USB-A port.
-//! Pings home every 5 seconds, shows and logs whether the answer came, and
-//! writes a CSV row per ping to the microSD card. The logic and the screen
-//! are in `m5_common::lora`. No WiFi.
+//! The Tab5 as a station of the IP network over LoRa, with an E220 dongle on
+//! its USB-A port. The logic and the screen are in `m5_common::lora`. No WiFi.
+//!
+//! It is 10.220.0.N, N being its address: it answers pings and CoAP requests
+//! (/msg, /status), and shows text sent to UDP port 5000. It pings the other
+//! stations now and then and shows who is there.
+//!
+//! Messages, typed on the Tab5 Keyboard or picked on the screen, go to the
+//! chosen station. They wait on the card until it has them, also over a restart.
+//!
+//! The range test pings home every 5 seconds while it is switched on and writes
+//! a CSV row per ping to the microSD card. Another button measures the
+//! throughput to home and back.
 //!
 //! The picture follows the accelerometer, except in the keyboard.
-//!
-//! With the Tab5 Keyboard, typed messages go home, and to a CSV of their own.
-//! They wait on the card until home has them, also over a restart. Messages
-//! from home are shown with or without it.
-//!
-//! On the IP network over LoRa it is 10.220.0.N, N being its address: it answers
-//! pings and CoAP requests (/msg, /status), and shows text sent to UDP port 5000.
-//!
-//! A button on the screen, or Enter, measures the throughput to home and back.
 
 #[allow(dead_code)]
 #[path = "../display.rs"]
@@ -37,13 +37,14 @@ use m5_common::lora::bench::Bench;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220::coap::{Outbox, Seen};
+use m5_common::lora::hosts::{Hosts, WAIT_MS};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
 use m5_common::lora::frame::{split_rssi, Decoder, Rx};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
-use m5_common::lora::net::{Host, Taken};
+use m5_common::lora::net::{Got, Host, Taken};
 use m5_common::lora::range::hex;
-use m5_common::lora::screen::{button_area, draw_input, input_area, Sd, Usb, View};
+use m5_common::lora::screen::{draw_input, input_area, Action, Page, Sd, Ui, Usb, View, PHRASES};
 use m5_common::lora::store::Store;
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
@@ -63,6 +64,11 @@ extern "C" {
 /// LORA_SELF / LORA_HOME in `.env` or on the `make` command line.
 const SELF: u8 = address(option_env!("LORA_SELF"), 3);
 const HOME: u8 = address(option_env!("LORA_HOME"), 1);
+/// The stations known from the start. Others are added when they are heard.
+const HOSTS: &str = match option_env!("LORA_HOSTS") {
+    Some(s) if !s.is_empty() => s,
+    _ => "1=lager,2=session,3=tab5",
+};
 /// What the dongle must be set to: 115200 baud, SF9/125 kHz, channel 0, Strict
 /// Mode with 100 ms for a free channel.
 const CONFIG: Config = Config::range_test(SELF as u16);
@@ -102,12 +108,15 @@ fn main() -> anyhow::Result<()> {
     let mut bench_csv = csv.as_ref().map(CsvLog::bench);
 
     let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() });
-    // The messages that wait, and the ids of those received.
-    let mut stores = csv.as_ref().map(|_| ["outbox", "seen"].map(|n| Store::new(Path::new("/sd"), n)));
-    if let Some([outbox, seen]) = &stores {
-        link.chat.restore(outbox.load(Outbox::decode), seen.load(Seen::decode));
-        log::info!("chat: {} messages waiting", link.chat.waiting_count());
+    link.range.run(false);
+    let mut hosts = Hosts::new(SELF, HOSTS);
+    for s in hosts.iter() {
+        link.chat(s.address);
     }
+    // For each station the messages that wait, and the ids of those received.
+    let mut stores: Vec<[Store; 2]> = Vec::new();
+    let first = hosts.iter().map(|s| s.address).find(|&a| a != HOME).unwrap_or(HOME);
+    let mut ui = Ui { page: Page::Network, peer: first };
     let mut input = Input::default();
     let mut time = [0u8; 7];
     match unsafe { tab5_rtc_read(time.as_mut_ptr()) } {
@@ -170,26 +179,44 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        let tapped = touch.as_ref().and_then(Touch::take_tap).is_some_and(|(x, y)| {
-            let turn = auto_turn.turn();
-            !input.is_open() && button_area(turn.size(lcd.size())).contains(turn.from_panel(Point::new(x, y), lcd.size()))
+        // What was tapped is what the screen showed.
+        let tapped = touch.as_ref().and_then(Touch::take_tap).zip(shown.as_ref()).and_then(|((x, y), (view, turn))| {
+            view.tapped(turn.from_panel(Point::new(x, y), lcd.size()), turn.size(lcd.size()))
         });
-        if tapped && usb == Usb::Connected {
-            bench.toggle(now(), &link);
+        if let Some(action) = tapped {
+            log::info!("tap: {action:?}");
+        }
+        match tapped {
+            Some(Action::Show(page)) => ui.page = page,
+            Some(Action::Open(peer)) => ui = Ui { page: Page::Messages, peer },
+            Some(Action::Ping(address)) if usb == Usb::Connected => hosts.ask(address),
+            Some(Action::Phrase(i)) => link.say(ui.peer, PHRASES[i].into(), now()),
+            Some(Action::Range) if usb == Usb::Connected || link.range.running() => {
+                let run = !link.range.running();
+                link.range.run(run);
+            }
+            Some(Action::Bench) if usb == Usb::Connected => bench.toggle(now(), &link),
+            _ => {}
         }
         for key in keyboard.poll(now()).iter().flat_map(|event| Key::parse(event)) {
             if key == Key::Enter {
                 let again = last_enter.replace(now()).is_some_and(|t| now() < t + ENTER_PAUSE_MS);
-                if !input.is_open() && !again && usb == Usb::Connected {
+                if !input.is_open() && !again && usb == Usb::Connected && ui.page == Page::Range {
                     bench.toggle(now(), &link);
                 }
             }
             if let Some(text) = input.key(key) {
-                link.say(text, now());
+                link.say(ui.peer, text, now());
+            }
+            if input.is_open() {
+                ui.page = Page::Messages;
             }
         }
+        if ui.page == Page::Messages {
+            link.chat(ui.peer).unread = 0;
+        }
 
-        let view = (View::new(usb, sd, &link, &bench, &input, now()), auto_turn.turn());
+        let view = (View::new(ui, SELF, usb, sd, &hosts, &link, &bench, &input, now()), auto_turn.turn());
         if shown.as_ref() != Some(&view) {
             let mut turned = Turned(&mut canvas, view.1);
             view.0.draw(&mut turned);
@@ -225,16 +252,31 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        let changed = [link.chat.save_outbox(), link.chat.save_seen()];
-        for (store, changed) in stores.iter_mut().flatten().zip(changed) {
-            let saved = match changed {
-                Some(contents) => store.save(contents, now()),
-                None => store.retry(now()),
-            };
-            if let Err(e) = saved {
-                log::error!("sd: messages: {e}");
-                sd = Sd::Failed;
+        for (i, chat) in link.chats.iter_mut().enumerate() {
+            if csv.is_none() {
+                break;
             }
+            if stores.len() == i {
+                // Home's have no number, as before there were others.
+                let peer = chat.peer();
+                let name = |n: &str| if peer == HOME { n.into() } else { format!("{n}-{peer}") };
+                let new = [name("outbox"), name("seen")].map(|n| Store::new(Path::new("/sd"), &n));
+                chat.restore(new[0].load(Outbox::decode), new[1].load(Seen::decode));
+                log::info!("chat {peer}: {} messages waiting", chat.waiting_count());
+                stores.push(new);
+            }
+            let changed = [chat.save_outbox(), chat.save_seen()];
+            for (store, changed) in stores[i].iter_mut().zip(changed) {
+                let saved = match changed {
+                    Some(contents) => store.save(contents, now()),
+                    None => store.retry(now()),
+                };
+                if let Err(e) = saved {
+                    log::error!("sd: messages: {e}");
+                    sd = Sd::Failed;
+                }
+            }
+            hosts.eager(chat.peer(), chat.waiting_count() > 0, now());
         }
 
         for row in std::mem::take(&mut bench.rows) {
@@ -255,16 +297,29 @@ fn main() -> anyhow::Result<()> {
         if benching || usb != Usb::Connected {
             host.drop_answer();
         }
+        if !hold && !host.busy() && usb == Usb::Connected && link.idle(now()) {
+            if let Some(address) = hosts.due(now(), link.range.running()) {
+                host.ping(address, hosts.seq(), now());
+            }
+        }
         if let Some((to, piece)) = host.packet(now()).filter(|_| !link.waiting(now())) {
             match modem.send(now(), Target::Address { address: to as u16, channel: CONFIG.channel }, piece) {
                 Ok(us) => {
-                    log::info!("tx IP to={to} len={}", piece.len());
-                    link.ip_sent(now(), us as u64 / 1000);
+                    log::info!("tx IP to={to} len={}{}", piece.len(), if host.pinging() { " ping" } else { "" });
+                    if host.pinging() {
+                        hosts.sent(to, now());
+                        link.ip_pinged(now(), WAIT_MS);
+                    } else {
+                        link.ip_sent(now(), us as u64 / 1000);
+                    }
                     host.sent();
                 }
                 Err(Error::Busy { .. }) => {} // the piece before is still going out
                 Err(e) => {
                     log::warn!("tx IP: {e}");
+                    if host.pinging() {
+                        hosts.not_sent(now());
+                    }
                     host.drop_answer();
                 }
             }
@@ -273,7 +328,7 @@ fn main() -> anyhow::Result<()> {
             let packet = tx.encode();
             // Everyone may listen to pings, to see where they still arrive. Only
             // home answers, as they carry its address.
-            let address = if matches!(tx, Tx::Ping(_)) { BROADCAST } else { HOME as u16 };
+            let address = if matches!(tx, Tx::Ping(_)) && link.range.running() { BROADCAST } else { tx.to() as u16 };
             match modem.send(now(), Target::Address { address, channel: CONFIG.channel }, &packet) {
                 Ok(_) => log::info!("tx {} hex={}", tx.name(), hex(&packet)),
                 Err(e) => {
@@ -308,6 +363,20 @@ fn main() -> anyhow::Result<()> {
                         let taken = host.receive(data, at_ms, || link.status_text(at_ms));
                         if taken != Taken::Other {
                             log::info!("rx IP len={} rssi={rssi:?} {taken:?}", data.len());
+                            // The CRC was right, so this is the sender.
+                            let from = data[2];
+                            hosts.heard(from, rssi, at_ms);
+                            link.heard_from(from, at_ms);
+                            let name = hosts.name(from);
+                            match &taken {
+                                Taken::Done(Some(Got::Pong(_, seq))) => hosts.answered(from, *seq, rssi, at_ms),
+                                Taken::Done(Some(Got::Pinged(_))) => hosts.note(format!("{name}からping"), at_ms),
+                                Taken::Done(Some(Got::Text(..) | Got::Post(..))) => {
+                                    hosts.note(format!("{name}からメッセージ"), at_ms)
+                                }
+                                Taken::Done(Some(Got::Request(_))) => hosts.note(format!("{name}からCoAP"), at_ms),
+                                _ => {}
+                            }
                         }
                         match taken {
                             Taken::Other => {}
@@ -320,6 +389,14 @@ fn main() -> anyhow::Result<()> {
                                 continue;
                             }
                         }
+                    }
+                    let sender = match &item {
+                        Rx::Packet(p, rssi) => Some((p.from, *rssi)),
+                        Rx::Text(t, rssi) => Some((t.from, *rssi)),
+                        Rx::Raw(_) => None,
+                    };
+                    if let Some((from, rssi)) = sender {
+                        hosts.heard(from, rssi, at_ms);
                     }
                     let (answered, line) = link.receive(item, at_ms);
                     log::info!("{line}");
@@ -341,6 +418,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         link.timeout(checked);
+        hosts.update(checked, usb == Usb::Connected);
         bench.update(checked, usb == Usb::Connected, &mut link);
         for row in rows {
             log::info!("csv {}", row.csv());

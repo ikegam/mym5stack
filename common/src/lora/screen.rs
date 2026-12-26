@@ -1,5 +1,9 @@
-//! Range test screen (1280x720 or 720x1280, RGB565): black on white and
+//! Screen of the LoRa app (1280x720 or 720x1280, RGB565): black on white and
 //! large, to be readable outdoors. `crate::turn` puts it onto the panel.
+//!
+//! Three pages: the stations of the network, the messages with one of them, and
+//! the range test. That a station is away is normal and shown in grey; red is
+//! only for what is wrong with this device.
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
@@ -9,72 +13,71 @@ use u8g2_fonts::{fonts, FontRenderer};
 
 use super::bench::{Bench, End, Shown, ROUNDS};
 use super::chat::{Message, State};
+use super::hosts::{seconds, Hosts, Presence};
 use super::input::Input;
 use super::link::Link;
-use super::range::{hex, RECENT};
+use super::net::NET;
+use super::range::RECENT;
 
 const MARGIN: i32 = 28;
 /// Width of an ASCII character of the 16 px font; kanji are twice as wide.
 const CELL: i32 = 8;
-const STATUS_H: i32 = 80;
 /// Messages and the input line: double-size text after a label.
 const LINE_H: i32 = 40;
 const LABEL_W: i32 = 8 * CELL * 2;
 const INPUT_H: i32 = 2 * LINE_H + 16;
-const BUTTON_H: i32 = 108;
-/// Two lines beside or above the button.
+const HEADER_H: i32 = 72;
+const ALERT_H: i32 = 52;
+const TABS_H: i32 = 88;
+const CARD_H: i32 = 112;
+const PING_W: i32 = 150;
+const CHIP_H: i32 = 64;
+const PHRASE_H: i32 = 68;
+const BUTTON_H: i32 = 84;
 const BENCH_LINE_H: i32 = 50;
-
-/// Where things go, as x, y, width, height.
-struct Layout {
-    width: i32,
-    /// The big word.
-    head: Area,
-    /// Two by two numbers.
-    numbers: Area,
-    status: [Area; 2],
-    /// The rest, down to `bench`.
-    rest: i32,
-    /// Lines about the throughput test: x, y, width. Below or beside, the button.
-    bench: (i32, i32, i32),
-    button: Area,
-}
-
-type Area = (i32, i32, i32, i32);
-
-impl Layout {
-    /// With messages (`chat`), the big word and the numbers are smaller.
-    fn new(size: Size, chat: bool) -> Self {
-        let width = size.width as i32;
-        if size.width > size.height {
-            let (half, top) = (width / 2, if chat { 300 } else { 400 });
-            let status = [0, half].map(|x| (x, top + 10, half, STATUS_H));
-            let y = size.height as i32 - BUTTON_H - 12;
-            let button = (MARGIN, y, 400, BUTTON_H);
-            let bench = (2 * MARGIN + 400, y, width - 3 * MARGIN - 400);
-            Self { width, head: (0, 0, half, top), numbers: (half, 0, half, top), status, rest: top + 100, bench, button }
-        } else {
-            let (head, numbers) = if chat { (300, 310) } else { (380, 400) };
-            let y = if chat { 615 } else { 790 };
-            let status = [y, y + 90].map(|y| (0, y, width, STATUS_H));
-            let numbers = (0, y - numbers, width, numbers);
-            let button = (MARGIN, size.height as i32 - BUTTON_H - 12, width - 2 * MARGIN, BUTTON_H);
-            let bench = (MARGIN, button.1 - 2 * BENCH_LINE_H, width - 2 * MARGIN);
-            Self { width, head: (0, 0, width, head), numbers, status, rest: y + 190, bench, button }
-        }
-    }
-
-    /// The narrowest these areas get, for checking that texts fit.
-    #[cfg(test)]
-    const NARROWEST: i32 = 640;
-}
 
 const BG: Rgb565 = Rgb565::WHITE;
 const INK: Rgb565 = Rgb565::BLACK;
 const INPUT_BG: Rgb565 = Rgb565::new(31, 62, 22);
 const GOOD: Rgb565 = Rgb565::new(0, 28, 4);
 const BAD: Rgb565 = Rgb565::new(22, 0, 0);
-const OFF: Rgb565 = Rgb565::new(18, 36, 18);
+const OFF: Rgb565 = Rgb565::new(15, 30, 15);
+const PALE: Rgb565 = Rgb565::new(27, 55, 27);
+
+/// Ready to send without a keyboard.
+pub const PHRASES: [&str; 4] = ["了解", "いまどこ？", "これから帰ります", "少し遅れます"];
+
+type Area = (i32, i32, i32, i32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Network,
+    Messages,
+    Range,
+}
+
+/// What the user is looking at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ui {
+    pub page: Page,
+    /// Whose messages are shown, and who gets what is typed.
+    pub peer: u8,
+}
+
+/// What a tap asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Show(Page),
+    /// The messages with this station.
+    Open(u8),
+    Ping(u8),
+    /// One of `PHRASES`.
+    Phrase(usize),
+    /// Starts or stops the range test.
+    Range,
+    /// The same for the throughput test.
+    Bench,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usb {
@@ -97,165 +100,307 @@ pub enum Sd {
     Logging { rows: u32 },
 }
 
-impl Sd {
-    fn label(&self) -> (String, bool) {
-        match self {
-            Sd::Missing => ("SDなし 記録していません".into(), false),
-            Sd::Failed => ("SD書き込みエラー".into(), false),
-            Sd::Logging { rows } => (format!("SD 記録中 {rows}行"), true),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Card {
+    address: u8,
+    name: String,
+    presence: Presence,
+    detail: String,
+    unread: u32,
+    waiting: usize,
+    pinging: bool,
+}
+
+/// The range test page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Test {
+    running: bool,
+    /// The big word, its size and its background.
+    head: (String, i32, Rgb565),
+    under: String,
+    /// Label and value.
+    numbers: [(String, String); 4],
+    bench: Shown,
 }
 
 /// Everything shown but the input line; redraw when it changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
-    /// The big word, its size and its background.
-    head: (String, i32, Rgb565),
-    under: String,
-    tab5: String,
-    home: String,
-    rate: String,
-    lost: String,
-    sd: Sd,
-    clock: (String, bool),
-    other: Option<(String, String)>,
+    ui: Ui,
+    title: String,
+    clock: String,
+    /// What is wrong with this device.
+    alert: Option<String>,
+    sd: Option<String>,
+    cards: Vec<Card>,
+    log: Vec<String>,
     messages: Vec<Message>,
-    bench: Shown,
-    /// Whether a test can be started.
-    ready: bool,
+    hint: Option<String>,
+    test: Option<Test>,
+    connected: bool,
     /// Whether the input line covers the bottom.
     input: bool,
 }
 
+struct Button {
+    area: Area,
+    label: String,
+    scale: i32,
+    fill: Rgb565,
+    ink: Rgb565,
+    action: Action,
+}
+
 impl View {
-    pub fn new(usb: Usb, sd: Sd, link: &Link, bench: &Bench, input: &Input, now: u64) -> Self {
-        let r = &link.range;
-        let reply = r.last.and_then(|l| l.reply);
-        let head = match (usb, r.last) {
-            (Usb::Failed, _) => ("USB起動失敗".into(), 7, BAD),
-            (Usb::Empty, _) => ("USB未接続".into(), 7, BAD),
-            (Usb::Opening, _) => ("USB準備中".into(), 7, INK),
-            (Usb::Other { .. }, _) => ("別のUSB機器".into(), 7, BAD),
-            (Usb::Connected, None) => ("待機中".into(), 10, INK),
-            (Usb::Connected, Some(_)) if reply.is_some() => ("OK".into(), 18, GOOD),
-            (Usb::Connected, Some(l)) if l.busy => ("混雑".into(), 14, INK),
-            (Usb::Connected, Some(_)) => ("LOST".into(), 18, BAD),
-        };
-        let under = match (usb, r.last) {
-            (Usb::Other { vid, pid }, _) => format!("{vid:04x}:{pid:04x}"),
-            (Usb::Connected, Some(l)) => {
-                format!("PING {}{}", l.seq, reply.map_or(String::new(), |p| format!("  往復 {} ms", p.rtt_ms)))
-            }
-            (Usb::Connected, None) => "最初のPINGを送ります".into(),
-            _ => "ドングルを確認".into(),
-        };
-        let dbm = |v: Option<i16>| v.map_or("--".into(), |v| v.to_string());
-        let (ok, total) = r.delivery();
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(ui: Ui, me: u8, usb: Usb, sd: Sd, hosts: &Hosts, link: &Link, bench: &Bench, input: &Input, now: u64) -> Self {
+        let clock = &link.range.clock;
         // Japan time; minutes are enough to compare with a watch.
-        let minutes = r.clock.unix_ms(now) / 60_000 + 9 * 60;
-        let time = format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60);
-        let clock = match (r.clock.synced(), r.clock.is_set()) {
-            (true, _) => (format!("時計 {time} 同期済み"), true),
-            (false, true) => (format!("時計 {time} 未同期"), false),
-            (false, false) => ("時計 未同期".into(), false),
+        let time = |at: u64| {
+            let minutes = clock.unix_ms(at) / 60_000 + 9 * 60;
+            format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
         };
+        let [a, b, c] = NET;
+        let alert = match usb {
+            Usb::Failed => Some("USBを起動できません".into()),
+            Usb::Empty => Some("ドングル未接続 USB-Aに挿してください".into()),
+            Usb::Opening => Some("ドングルを準備中".into()),
+            Usb::Other { vid, pid } => Some(format!("別のUSB機器です {vid:04x}:{pid:04x}")),
+            Usb::Connected => None,
+        };
+        let sd = match sd {
+            Sd::Missing => Some("SDなし 電源を切ると未送信分は消えます".into()),
+            Sd::Failed => Some("SDに書き込めません".into()),
+            Sd::Logging { .. } => None,
+        };
+        let chat = |peer| link.chats.iter().find(|c| c.peer() == peer);
+        let cards: Vec<Card> = hosts
+            .iter()
+            .map(|s| {
+                let presence = s.presence(now);
+                let rssi = s.rssi.map_or(String::new(), |r| format!("  {r}dBm"));
+                let rtt = s.rtt_ms.map_or(String::new(), |r| format!("  往復{}", seconds(r)));
+                let detail = match (presence, s.heard) {
+                    (Presence::There, _) => format!("オンライン{rssi}{rtt}"),
+                    (Presence::Away, Some(t)) => format!("不在  最後は{}", ago(now - t.min(now))),
+                    _ => "未確認".into(),
+                };
+                let (unread, waiting) = chat(s.address).map_or((0, 0), |c| (c.unread, c.waiting_count()));
+                let pinging = hosts.pinging(s.address);
+                Card { address: s.address, name: s.name.clone(), presence, detail, unread, waiting, pinging }
+            })
+            .collect();
+        let log = hosts.log().rev().map(|e| {
+            let count = if e.count > 1 { format!(" x{}", e.count) } else { String::new() };
+            let at = if clock.is_set() { time(e.at) } else { "--:--".into() };
+            format!("{at} {}{count}", e.text)
+        });
+        let peer = chat(ui.peer);
+        let away = cards.iter().any(|c| c.address == ui.peer && c.presence != Presence::There);
+        let hint = match peer {
+            Some(c) if c.waiting_count() > 0 && away => Some("相手が見えたら自動で送ります"),
+            Some(c) if c.waiting_count() > 0 && c.no_service() => Some("相手はいますが 受信プログラムの返事なし"),
+            _ => None,
+        };
+        // Only what the page shows, so that nothing else makes it redraw.
         Self {
-            head,
-            under,
-            tab5: dbm(reply.and_then(|p| p.rssi_tab5)),
-            home: dbm(reply.and_then(|p| p.rssi_home)),
-            rate: if total == 0 { "--".into() } else { format!("{ok}/{total}") },
-            lost: r.lost_in_a_row.to_string(),
+            title: format!("{} {a}.{b}.{c}.{me}", hosts.own_name()),
+            clock: if clock.is_set() { time(now) } else { "--:--".into() },
+            alert,
             sd,
-            clock,
-            other: r.other.as_ref().map(|o| {
-                let text = format!("他の受信 {} dBm {}", dbm(o.rssi), printable(&o.payload));
-                (text, hex(&o.payload))
-            }),
-            messages: link.chat.messages().cloned().collect(),
-            bench: bench.shown(),
-            ready: usb == Usb::Connected,
+            log: if ui.page == Page::Network { log.collect() } else { Vec::new() },
+            messages: match (ui.page, peer) {
+                (Page::Messages, Some(c)) => c.messages().cloned().collect(),
+                _ => Vec::new(),
+            },
+            hint: hint.map(String::from).filter(|_| ui.page == Page::Messages),
+            test: (ui.page == Page::Range).then(|| Test::new(usb, &hosts.name(link.home()), link, bench)),
+            connected: usb == Usb::Connected,
             input: input.is_open(),
+            cards,
+            ui,
         }
+    }
+
+    /// Top and bottom of what lies between the header and the tabs.
+    fn middle(&self, size: Size) -> (i32, i32) {
+        let top = HEADER_H + if self.alert.is_some() { ALERT_H } else { 0 };
+        let bottom = if self.input { INPUT_H } else { TABS_H };
+        (top + 8, size.height as i32 - bottom - 8)
+    }
+
+    /// Where the station cards go; those that don't fit are left out.
+    fn card_areas(&self, size: Size) -> impl Iterator<Item = (&Card, Area)> {
+        let ((top, bottom), w) = (self.middle(size), size.width as i32);
+        let room = ((bottom - top - 3 * LINE_H) / CARD_H).max(1);
+        self.cards.iter().take(room as usize).zip(0..).map(move |(c, i)| (c, (0, top + i * CARD_H, w, CARD_H)))
+    }
+
+    fn buttons(&self, size: Size) -> Vec<Button> {
+        let (w, h) = (size.width as i32, size.height as i32);
+        let wide = w > h;
+        let (top, bottom) = self.middle(size);
+        let mut all = Vec::new();
+        let mut add = |area, label: String, scale, (fill, ink), action| {
+            all.push(Button { area, label, scale, fill, ink, action });
+        };
+        if !self.input {
+            let unread: u32 = self.cards.iter().map(|c| c.unread).sum();
+            let messages = if unread > 0 { format!("新着 {unread}件") } else { "メッセージ".into() };
+            let tabs = [(Page::Network, "ネットワーク".into()), (Page::Messages, messages), (Page::Range, "距離試験".into())];
+            for (i, (page, label)) in (0..).zip(tabs) {
+                let colors = if page == self.ui.page { (INK, BG) } else { (PALE, INK) };
+                let area = (w * i / 3 + 2, h - TABS_H, w * (i + 1) / 3 - w * i / 3 - 4, TABS_H);
+                add(area, label, if wide { 3 } else { 2 }, colors, Action::Show(page));
+            }
+        }
+        match self.ui.page {
+            Page::Network => {
+                for (c, (x, y, w, h)) in self.card_areas(size) {
+                    add((x, y, w - PING_W - MARGIN, h), String::new(), 2, (BG, INK), Action::Open(c.address));
+                    let colors = if self.connected && !c.pinging { (INK, BG) } else { (OFF, BG) };
+                    let label = if c.pinging { "..." } else { "ping" };
+                    add((w - PING_W - MARGIN, y + 16, PING_W, h - 32), label.into(), 3, colors, Action::Ping(c.address));
+                }
+            }
+            Page::Messages => {
+                let n = self.cards.len().clamp(1, if wide { 6 } else { 4 }) as i32;
+                let chip = ((w - 2 * MARGIN) / n).min(260);
+                for (i, c) in (0..n).zip(&self.cards) {
+                    let there = c.presence == Presence::There;
+                    let colors = match (c.address == self.ui.peer, there) {
+                        (true, true) => (GOOD, BG),
+                        (true, false) => (OFF, BG),
+                        (false, true) => (PALE, GOOD),
+                        (false, false) => (PALE, OFF),
+                    };
+                    let unread = if c.unread > 0 { format!("({})", c.unread) } else { String::new() };
+                    let label: String = fit(&format!("{}{unread}", c.name), (chip - 24) / (CELL * 2));
+                    add((MARGIN + i * chip, top, chip - 12, CHIP_H), label, 2, colors, Action::Open(c.address));
+                }
+                if !self.input {
+                    let (columns, rows) = if wide { (4, 1) } else { (2, 2) };
+                    let phrase = (w - 2 * MARGIN) / columns;
+                    for (i, p) in (0..).zip(PHRASES) {
+                        let y = bottom - (rows - i / columns) * (PHRASE_H + 8);
+                        let area = (MARGIN + i % columns * phrase + 4, y, phrase - 8, PHRASE_H);
+                        add(area, p.into(), 2, (PALE, INK), Action::Phrase(i as usize));
+                    }
+                }
+            }
+            Page::Range => {
+                if let (Some(t), false) = (&self.test, self.input) {
+                    let half = (w - 2 * MARGIN) / 2;
+                    let on = |stop| match (stop, self.connected) {
+                        (true, _) => (BAD, BG),
+                        (_, true) => (INK, BG),
+                        _ => (OFF, BG),
+                    };
+                    let y = bottom - BUTTON_H;
+                    let label = if t.running { "試験を止める" } else { "試験を始める" };
+                    add((MARGIN, y, half - 8, BUTTON_H), label.into(), 3, on(t.running), Action::Range);
+                    let idle = matches!(t.bench, Shown::Idle(_));
+                    let label = if idle { "速度測定" } else { "測定を中止" };
+                    add((MARGIN + half + 8, y, half - 8, BUTTON_H), label.into(), 3, on(!idle), Action::Bench);
+                }
+            }
+        }
+        all
+    }
+
+    /// What a tap at `p` asks for.
+    pub fn tapped(&self, p: Point, size: Size) -> Option<Action> {
+        let hit = |b: &Button| rectangle(b.area).offset(4).contains(p);
+        // The last one is on top.
+        self.buttons(size).iter().rev().find(|b| hit(b)).map(|b| b.action)
     }
 
     pub fn draw<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
-        let chat = self.input || !self.messages.is_empty();
-        let layout = Layout::new(d.size(), chat);
-        let bottom = if self.input { input_area(d.size()).top_left.y } else { layout.bench.1 };
+        let size = d.size();
+        let w = size.width as i32;
         d.clear(BG).ok();
-        let (head, scale, color) = &self.head;
-        let scale = &if chat { (*scale).min(12) } else { *scale };
-        fill(d, layout.head, *color);
-        let (x, y, w, h) = layout.head;
-        text(d, head, x + (w - cells(head) * CELL * scale) / 2, y + h * 2 / 5 - 8 * scale, *scale, BG);
-        text(d, &self.under, x + MARGIN, y + h - 80, 3, BG);
-
-        let recent = format!("直近{RECENT}回");
-        let numbers = [("Tab5 dBm", &self.tab5), ("家 dBm", &self.home), (&recent, &self.rate), ("連続LOST", &self.lost)];
-        let big = if chat { 5 } else { 7 };
-        let (x, y, w, h) = layout.numbers;
-        for (i, (label, value)) in (0..).zip(numbers) {
-            let (x, y) = (x + i % 2 * w / 2 + MARGIN, y + if chat { 14 } else { 30 } + i / 2 * h / 2);
-            text(d, label, x, y, 3, INK);
-            text(d, value, x, y + if chat { 50 } else { 64 }, if cells(value) > 5 { 5 } else { big }, INK);
+        fill(d, (0, 0, w, HEADER_H), INK);
+        text(d, &self.title, MARGIN, 14, 3, BG);
+        text(d, &self.clock, w - MARGIN - cells(&self.clock) * CELL * 3, 14, 3, BG);
+        if let Some(alert) = &self.alert {
+            fill(d, (0, HEADER_H, w, ALERT_H), BAD);
+            text(d, alert, MARGIN, HEADER_H + 10, 2, BG);
         }
-
-        let (sd, sd_ok) = self.sd.label();
-        status(d, layout.status[0], &sd, sd_ok);
-        status(d, layout.status[1], &self.clock.0, self.clock.1);
-
-        if !self.input {
-            self.draw_bench(d, &layout);
+        for b in self.buttons(size).iter().filter(|b| !b.label.is_empty()) {
+            fill(d, b.area, b.fill);
+            let (x, y, w, h) = b.area;
+            let width = cells(&b.label) * CELL * b.scale;
+            text(d, &b.label, x + (w - width) / 2, y + h / 2 - 8 * b.scale, b.scale, b.ink);
         }
-        if !chat {
-            if let Some((line, hex)) = &self.other {
-                for (l, y) in [(line, layout.rest), (hex, layout.rest + LINE_H)] {
-                    text(d, &cut(l, layout.width, 2), MARGIN, y, 2, INK);
-                }
+        match self.ui.page {
+            Page::Network => self.draw_network(d),
+            Page::Messages => self.draw_messages(d),
+            Page::Range => self.draw_test(d),
+        }
+    }
+
+    fn draw_network<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
+        let size = d.size();
+        let (mut y, bottom) = self.middle(size);
+        let w = size.width as i32;
+        let [a, b, c] = NET;
+        for (card, (_, top, w, h)) in self.card_areas(size) {
+            let there = card.presence == Presence::There;
+            fill(d, (0, top + 8, 12, h - 16), if there { GOOD } else { PALE });
+            let ink = if there { INK } else { OFF };
+            let name = fit(&card.name, 10);
+            text(d, &name, MARGIN, top + 8, 3, ink);
+            let x = MARGIN + (cells(&name) + 1) * CELL * 3;
+            text(d, &format!("{a}.{b}.{c}.{}", card.address), x, top + 20, 2, ink);
+            let mut detail = card.detail.clone();
+            if card.unread > 0 {
+                detail += &format!("  新着{}", card.unread);
             }
-            return;
+            if card.waiting > 0 {
+                detail += &format!("  送信待ち{}", card.waiting);
+            }
+            let room = (w - PING_W - 3 * MARGIN) / (CELL * 2);
+            text(d, &fit(&detail, room), MARGIN, top + 66, 2, if there { GOOD } else { OFF });
+            fill(d, (MARGIN, top + h - 2, w - 2 * MARGIN, 2), PALE);
+            y = top + h;
         }
-        let mut bottom = bottom;
-        if let (Some((line, _)), false) = (&self.other, self.input) {
+        y += 12;
+        for (line, ink) in self.sd.iter().map(|s| (s, OFF)).chain(self.log.iter().map(|l| (l, INK))) {
+            if y + LINE_H > bottom {
+                break;
+            }
+            text(d, &cut(line, w, 2), MARGIN, y, 2, ink);
+            y += LINE_H;
+        }
+    }
+
+    /// The newest messages that fit.
+    fn draw_messages<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
+        let size = d.size();
+        let (w, wide) = (size.width as i32, size.width > size.height);
+        let (top, mut bottom) = self.middle(size);
+        let top = top + CHIP_H + 16;
+        if !self.input {
+            bottom -= if wide { 1 } else { 2 } * (PHRASE_H + 8);
+        }
+        if let Some(hint) = &self.hint {
             bottom -= LINE_H;
-            text(d, &cut(line, layout.width, 2), MARGIN, bottom, 2, INK);
+            text(d, &cut(hint, w, 2), MARGIN, bottom, 2, OFF);
         }
-        self.draw_messages(d, &layout, bottom);
-    }
-
-    /// The button for the throughput test, and its progress or result.
-    fn draw_bench<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D, layout: &Layout) {
-        let (label, color) = match self.bench {
-            Shown::Idle(_) => ("速度測定", if self.ready { INK } else { OFF }),
-            _ => ("中止", BAD),
-        };
-        fill(d, layout.button, color);
-        let (x, y, w, _) = layout.button;
-        for (s, y, scale) in [(label, y + 16, 4), (KEY_HINT, y + 74, 2)] {
-            text(d, s, x + (w - cells(s) * CELL * scale) / 2, y, scale, BG);
-        }
-        let (x, y, w) = layout.bench;
-        for (i, l) in (0..).zip(bench_lines(self.bench)) {
-            debug_assert!(cells(&l) * CELL * 3 <= w, "{l}");
-            text(d, &l, x, y + 6 + i * BENCH_LINE_H, 3, INK);
-        }
-    }
-
-    /// The newest messages that fit above `bottom`.
-    fn draw_messages<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D, layout: &Layout, bottom: i32) {
-        let mut space = (bottom - layout.rest) / LINE_H;
+        let mut space = (bottom - top) / LINE_H;
         let mut blocks: Vec<(&Message, Vec<String>)> = Vec::new();
         for m in self.messages.iter().rev() {
-            let lines = wrap(&printable(m.text.as_bytes()), layout.width);
+            let lines = wrap(&printable(m.text.as_bytes()), w);
             space -= lines.len() as i32;
             if space < 0 {
                 break;
             }
             blocks.push((m, lines));
         }
-        let mut y = layout.rest;
+        if self.messages.is_empty() {
+            text(d, "まだメッセージはありません", MARGIN, top, 2, OFF);
+        }
+        let mut y = top;
         for (m, lines) in blocks.iter().rev() {
             let (label, color) = label(m.state);
             text(d, label, MARGIN, y, 2, color);
@@ -265,9 +410,83 @@ impl View {
             }
         }
     }
+
+    fn draw_test<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
+        let Some(t) = &self.test else { return };
+        let size = d.size();
+        let (w, wide) = (size.width as i32, size.width > size.height);
+        let (top, bottom) = self.middle(size);
+        // Without the input line, there is room for the lines above the buttons.
+        let bottom = bottom - if self.input { 0 } else { BUTTON_H + 2 * BENCH_LINE_H + 16 };
+        let (head, numbers): (Area, Area) = if wide {
+            ((0, top - 8, w / 2, bottom - top), (w / 2, top, w / 2, bottom - top))
+        } else {
+            let h = (bottom - top) / 2;
+            ((0, top - 8, w, h), (0, top + h, w, h))
+        };
+        let (word, scale, color) = &t.head;
+        fill(d, head, *color);
+        let (x, y, w, h) = head;
+        text(d, word, x + (w - cells(word) * CELL * scale) / 2, y + (h - 60) / 2 - 8 * scale, *scale, BG);
+        text(d, &t.under, x + MARGIN, y + h - 60, 3, BG);
+        let (x, y, w, h) = numbers;
+        for (i, (label, value)) in (0..).zip(&t.numbers) {
+            let (x, y) = (x + i % 2 * w / 2 + MARGIN, y + 8 + i / 2 * h / 2);
+            text(d, label, x, y, 2, INK);
+            text(d, value, x, y + 40, 5, INK);
+        }
+        if !self.input {
+            for (i, l) in (0..).zip(bench_lines(t.bench)) {
+                text(d, &l, MARGIN, bottom + 8 + i * BENCH_LINE_H, 3, INK);
+            }
+        }
+    }
 }
 
-const KEY_HINT: &str = "Enterキー";
+impl Test {
+    fn new(usb: Usb, home: &str, link: &Link, bench: &Bench) -> Self {
+        let r = &link.range;
+        let last = r.last.filter(|_| r.running() && usb == Usb::Connected);
+        let reply = last.and_then(|l| l.reply);
+        let head = match last {
+            _ if !r.running() => ("停止中", 8, OFF),
+            None => ("待機中", 8, INK),
+            Some(_) if reply.is_some() => ("OK", 14, GOOD),
+            Some(l) if l.busy => ("混雑", 12, INK),
+            // Not here is one of the results of a range test.
+            Some(_) => ("返事なし", 8, OFF),
+        };
+        let under = match last {
+            _ if !r.running() => format!("{}へ5秒おきにping", fit(home, 10)),
+            Some(l) => format!("PING {}{}", l.seq, reply.map_or(String::new(), |p| format!(" 往復{}", seconds(p.rtt_ms)))),
+            None => String::new(),
+        };
+        let dbm = |v: Option<i16>| v.map_or("--".into(), |v| v.to_string());
+        let (ok, total) = r.delivery();
+        let rate = if total == 0 { "--".into() } else { format!("{ok}/{total}") };
+        Self {
+            running: r.running(),
+            head: (head.0.into(), head.1, head.2),
+            under,
+            numbers: [
+                ("こちら dBm".into(), dbm(reply.and_then(|p| p.rssi_tab5))),
+                ("相手 dBm".into(), dbm(reply.and_then(|p| p.rssi_home))),
+                (format!("直近{RECENT}回"), rate),
+                ("連続で返事なし".into(), r.lost_in_a_row.to_string()),
+            ],
+            bench: bench.shown(),
+        }
+    }
+}
+
+/// "3分前", in steps that don't redraw the screen all the time.
+fn ago(ms: u64) -> String {
+    match ms / 60_000 {
+        0 => "1分以内".into(),
+        m @ 1..60 => format!("{m}分前"),
+        m => format!("{}時間前", m / 60),
+    }
+}
 
 fn bench_lines(bench: Shown) -> [String; 2] {
     let report = match bench {
@@ -295,20 +514,27 @@ fn bench_lines(bench: Shown) -> [String; 2] {
     ]
 }
 
-/// Where a tap counts for the button, a little beyond its edges.
-pub fn button_area(size: Size) -> Rectangle {
-    let (x, y, w, h) = Layout::new(size, false).button;
-    Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)).offset(12)
-}
-
 fn label(state: State) -> (&'static str, Rgb565) {
     match state {
-        State::Received => ("家から", INK),
-        State::Queued => ("待ち", INK),
+        State::Received => ("受信", INK),
+        State::Queued => ("待ち", OFF),
         State::Sent => ("送信中", INK),
         State::Delivered => ("届いた", GOOD),
         State::Failed => ("失敗", BAD),
     }
+}
+
+/// As much of `s` as fits into so many cells.
+fn fit(s: &str, mut room: i32) -> String {
+    let fits = |c: &char| {
+        room -= if c.is_ascii() { 1 } else { 2 };
+        room >= 0
+    };
+    s.chars().take_while(fits).collect()
+}
+
+fn rectangle((x, y, w, h): Area) -> Rectangle {
+    Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32))
 }
 
 /// The part of the screen with the input line.
@@ -334,16 +560,8 @@ pub fn draw_input<D: DrawTarget<Color = Rgb565> + OriginDimensions>(d: &mut D, i
     fill(d, (end.0, end.1, 4, 32), INK);
 }
 
-/// A status line; one that needs attention is white on red.
-fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, area: Area, s: &str, good: bool) {
-    if !good {
-        fill(d, area, BAD);
-    }
-    text(d, s, area.0 + MARGIN, area.1 + 16, 3, if good { INK } else { BG });
-}
-
 fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, (x, y, w, h): Area, color: Rgb565) {
-    d.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)), color).ok();
+    d.fill_solid(&rectangle((x, y, w.max(0), h.max(0))), color).ok();
 }
 
 fn font() -> FontRenderer {
@@ -363,12 +581,7 @@ fn cells(s: &str) -> i32 {
 
 /// As much of `s` as fits on a line across a screen of this width.
 fn cut(s: &str, width: i32, scale: i32) -> String {
-    let mut left = (width - 2 * MARGIN) / (CELL * scale);
-    let fits = |c: &char| {
-        left -= if c.is_ascii() { 1 } else { 2 };
-        left >= 0
-    };
-    s.chars().take_while(fits).collect()
+    fit(s, (width - 2 * MARGIN) / (CELL * scale))
 }
 
 /// Double-size lines beside a label.
@@ -423,12 +636,14 @@ impl<D: DrawTarget<Color = Rgb565>> DrawTarget for Scaled<'_, D> {
 mod tests {
     use super::super::bench::Report;
     use super::super::frame::{Kind, Packet, Rx};
+    use super::super::input::Key;
     use super::*;
 
     const ALL_USB: [Usb; 5] = [Usb::Failed, Usb::Empty, Usb::Opening, Usb::Other { vid: 1, pid: 2 }, Usb::Connected];
-    const ALL_SD: [Sd; 3] = [Sd::Missing, Sd::Failed, Sd::Logging { rows: 1 }];
+    const SIZES: [Size; 2] = [Size::new(1280, 720), Size::new(720, 1280)];
+    const PAGES: [Page; 3] = [Page::Network, Page::Messages, Page::Range];
 
-    /// A run with one answered ping.
+    /// A range test with one answered ping.
     fn answered() -> Link {
         let mut link = Link::new(3, 1, 0);
         let r = &mut link.range;
@@ -439,15 +654,28 @@ mod tests {
         link
     }
 
-    fn view(usb: Usb, sd: Sd, link: &Link, now: u64) -> View {
-        View::new(usb, sd, link, &Bench::new(3, 0), &Input::default(), now)
+    fn hosts(more: u8) -> Hosts {
+        let mut h = Hosts::new(3, "1=lager,2=session,3=tab5");
+        h.heard(2, Some(-101), 1000);
+        (0..more).for_each(|i| h.heard(100 + i, Some(-120), 1000));
+        h
     }
 
-    /// A blank screen that only knows what was drawn outside it or `area`.
+    fn typed(s: &str) -> Input {
+        let mut input = Input::default();
+        s.chars().for_each(|c| drop(input.key(Key::Char(c))));
+        input
+    }
+
+    fn view(page: Page, usb: Usb, hosts: &Hosts, link: &Link, input: &Input, now: u64) -> View {
+        View::new(Ui { page, peer: 1 }, 3, usb, Sd::Missing, hosts, link, &Bench::new(3, 0), input, now)
+    }
+
+    /// Fails for anything drawn outside `area`.
     struct Checked {
         size: Size,
         area: Rectangle,
-        ink: usize,
+        pixels: usize,
     }
 
     impl OriginDimensions for Checked {
@@ -461,112 +689,141 @@ mod tests {
         type Error = core::convert::Infallible;
 
         fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Self::Error> {
-            for Pixel(p, c) in pixels {
+            for Pixel(p, _) in pixels {
                 assert!(self.area.contains(p), "{p} is outside {:?}", self.area);
-                self.ink += (c == INK) as usize;
+                self.pixels += 1;
             }
+            Ok(())
+        }
+
+        fn fill_solid(&mut self, area: &Rectangle, _: Rgb565) -> Result<(), Self::Error> {
+            let inside = area.intersection(&self.area) == *area;
+            assert!(inside || area.is_zero_sized(), "{area:?} is outside {:?}", self.area);
+            self.pixels += 1;
             Ok(())
         }
     }
 
-    /// No text may be missing glyphs or run off the screen.
-    #[test]
-    fn labels_have_glyphs_and_fit() {
-        let mut waiting = Link::new(3, 1, 0);
-        waiting.range.receive(Rx::Raw(b"x\xC7".to_vec()), 0);
-        let mut guessed = Link::new(3, 1, 0);
-        guessed.range.clock.set_from_rtc(1_798_254_000, 0);
-        for r in [&waiting, &guessed, &answered()] {
-            for (usb, sd) in ALL_USB.iter().flat_map(|u| ALL_SD.map(|s| (*u, s))) {
-                let v = view(usb, sd, r, 0);
-                assert!(cells(&v.head.0) * CELL * v.head.1 <= Layout::NARROWEST, "{}", v.head.0);
-                for (s, scale) in [(&v.head.0, 0), (&v.under, 3), (&v.sd.label().0, 3), (&v.clock.0, 3)] {
-                    assert_eq!(&printable(s.as_bytes()), s);
-                    assert!(MARGIN + cells(s) * CELL * scale <= Layout::NARROWEST, "{s}");
-                }
+    fn check(v: &View, size: Size) {
+        let mut d = Checked { size, area: Rectangle::new(Point::zero(), size), pixels: 0 };
+        v.draw(&mut d);
+        assert!(d.pixels > 0);
+        let buttons = v.buttons(size);
+        for b in &buttons {
+            assert_eq!(printable(b.label.as_bytes()), b.label);
+            assert!(cells(&b.label) * CELL * b.scale <= b.area.2, "{} {:?}", b.label, b.area);
+            assert_eq!(v.tapped(rectangle(b.area).center(), size), Some(b.action));
+            for c in &buttons {
+                let shared = rectangle(b.area).intersection(&rectangle(c.area));
+                assert!(b.area == c.area || shared.is_zero_sized(), "{} {}", b.label, c.label);
             }
         }
-        let states = [State::Received, State::Queued, State::Sent, State::Delivered, State::Failed];
-        for s in states.map(|s| label(s).0) {
-            assert!(cells(s) < 8);
-            assert_eq!(printable(s.as_bytes()), s);
+        for s in v.log.iter().chain([&v.title, &v.clock]).chain(&v.alert).chain(&v.sd).chain(&v.hint) {
+            assert_eq!(&printable(s.as_bytes()), s);
         }
-        for s in ["家 dBm", "直近", "回", "連続LOST", "他の受信", "かな英数ーっ、。ゃゅょぁぃぅぇぉ"] {
-            assert_eq!(printable(s.as_bytes()), s);
+        let width = size.width as i32;
+        for s in v.alert.iter().chain(&v.sd).chain(&v.hint) {
+            assert_eq!(&cut(s, width, 2), s);
+        }
+        assert!((cells(&v.title) + 1 + cells(&v.clock)) * CELL * 3 + 2 * MARGIN <= width);
+        for c in &v.cards {
+            assert_eq!(printable(c.detail.as_bytes()), c.detail);
+            assert!(cells(&c.detail) <= (width - PING_W - 3 * MARGIN) / (CELL * 2), "{}", c.detail);
+        }
+        if let Some(t) = &v.test {
+            let head = if width > size.height as i32 { width / 2 } else { width };
+            assert!(cells(&t.head.0) * CELL * t.head.1 <= head);
+            assert!(cells(&t.under) * CELL * 3 + MARGIN <= head, "{}", t.under);
+            for (label, value) in &t.numbers {
+                assert_eq!(&printable(label.as_bytes()), label);
+                assert!(cells(label) * CELL * 2 + MARGIN <= head / 2 && cells(value) * CELL * 5 + MARGIN <= head / 2);
+            }
         }
     }
 
     #[test]
-    fn unprintable_bytes_become_dots() {
-        assert_eq!(printable(b"A\x00\nB"), "A..B");
-        assert_eq!(printable("家".as_bytes()), "家");
+    fn everything_fits_and_can_be_tapped() {
+        let mut link = answered();
+        for i in 0..12 {
+            link.say(1, if i % 2 == 0 { "あ".repeat(40) } else { "x".repeat(120) }, 0);
+        }
+        for (h, link) in [(hosts(0), Link::new(3, 1, 0)), (hosts(6), link)] {
+            for (size, page) in SIZES.iter().flat_map(|s| PAGES.map(|p| (*s, p))) {
+                for usb in ALL_USB {
+                    check(&view(page, usb, &h, &link, &Input::default(), 2000), size);
+                }
+                check(&view(page, Usb::Empty, &h, &link, &typed("hello"), 9_000_000), size);
+            }
+        }
     }
 
     #[test]
-    fn cuts_by_width() {
-        assert_eq!(cut(&"a".repeat(80), 1280, 2), "a".repeat(76));
-        assert_eq!(cut(&"家".repeat(80), 1280, 2), "家".repeat(38));
-        assert_eq!(cut("家", 720, 2), "家");
+    fn a_missing_station_is_no_fault() {
+        let mut link = Link::new(3, 1, 0);
+        link.range.run(false);
+        for page in PAGES {
+            let v = view(page, Usb::Connected, &hosts(0), &link, &Input::default(), 2000);
+            assert_eq!(v.alert, None);
+            assert!(v.buttons(SIZES[0]).iter().all(|b| b.fill != BAD));
+            assert!(v.test.is_none_or(|t| t.head.2 != BAD));
+        }
+        let v = view(Page::Network, Usb::Connected, &hosts(0), &link, &Input::default(), 2000);
+        assert_eq!(v.cards.iter().map(|c| c.detail.as_str()).collect::<Vec<_>>(), ["未確認", "オンライン  -101dBm"]);
+        let later = view(Page::Network, Usb::Connected, &hosts(0), &link, &Input::default(), 601_000);
+        assert_eq!(later.cards[1].detail, "不在  最後は10分前");
+    }
+
+    #[test]
+    fn redraws_only_for_a_reason() {
+        let (h, link) = (hosts(0), answered());
+        for page in PAGES {
+            let v = |input: &str, now| view(page, Usb::Connected, &h, &link, &typed(input), now);
+            assert!(v("", 2000) == v("", 3000));
+            assert!(v("a", 2000) == v("ab", 2000) && v("", 2000) != v("a", 2000));
+        }
+    }
+
+    #[test]
+    fn hints_for_messages_that_wait() {
+        let mut link = Link::new(3, 1, 0);
+        let hint = |link: &Link| view(Page::Messages, Usb::Connected, &hosts(0), link, &Input::default(), 2000).hint;
+        assert_eq!(hint(&link), None);
+        link.say(1, "x".into(), 0);
+        assert!(hint(&link).unwrap().contains("自動で"));
     }
 
     #[test]
     fn shows_the_last_ping() {
-        let sd = Sd::Logging { rows: 1 };
-        let mut r = answered();
-        let v = view(Usb::Connected, sd, &r, 1500);
-        assert_eq!((v.head.0.as_str(), v.tab5.as_str(), v.home.as_str()), ("OK", "-101", "-93"));
-        assert_eq!((v.rate.as_str(), v.clock.0.as_str()), ("1/1", "時計 12:00 同期済み"));
-        r.range.ping(6000, true);
-        r.range.timeout(8000);
-        assert_eq!(view(Usb::Connected, sd, &r, 8000).head.0, "LOST");
-        r.range.settle(false);
-        let v = view(Usb::Connected, sd, &r, 8000);
-        assert_eq!((v.head.0.as_str(), v.tab5.as_str(), v.home.as_str()), ("LOST", "--", "--"));
-        assert_eq!((v.rate.as_str(), v.lost.as_str()), ("1/2", "1"));
-        assert_eq!(view(Usb::Empty, sd, &r, 8000).head.0, "USB未接続");
-        // Nothing to redraw until something changes.
-        assert_eq!(v, view(Usb::Connected, sd, &r, 9000));
-        r.range.ping(11_000, true);
-        r.range.timeout(13_000);
-        r.range.settle(true);
-        let v = view(Usb::Connected, sd, &r, 13_000);
-        assert_eq!((v.head.0.as_str(), v.rate.as_str(), v.lost.as_str()), ("混雑", "1/2", "1"));
-        assert!(cells(&v.head.0) * CELL * v.head.1 <= Layout::NARROWEST);
-        assert_eq!(printable(v.head.0.as_bytes()), v.head.0);
-    }
-
-    fn typed(s: &str) -> Input {
-        let mut input = Input::default();
-        for c in s.chars() {
-            input.key(super::super::input::Key::Char(c));
-        }
-        input
-    }
-
-    /// Everything stays on the screen, and the input line in its place.
-    #[test]
-    fn messages_and_input_fit() {
         let mut link = answered();
-        for i in 0..12 {
-            link.say(if i % 2 == 0 { "あ".repeat(40) } else { "x".repeat(120) }, 0);
-        }
-        for size in [Size::new(1280, 720), Size::new(720, 1280)] {
-            let all = Rectangle::new(Point::zero(), size);
-            for input in [Input::default(), typed("hello")] {
-                let mut d = Checked { size, area: all, ink: 0 };
-                View::new(Usb::Connected, Sd::Missing, &link, &Bench::new(3, 0), &input, 0).draw(&mut d);
-                assert!(d.ink > 0);
-            }
+        let head = |link: &Link| view(Page::Range, Usb::Connected, &hosts(0), link, &Input::default(), 2000).test.unwrap();
+        let t = head(&link);
+        assert_eq!((t.head.0.as_str(), t.numbers[0].1.as_str(), t.numbers[1].1.as_str()), ("OK", "-101", "-93"));
+        link.range.ping(6000, true);
+        link.range.timeout(8000);
+        link.range.settle(false);
+        let t = head(&link);
+        assert_eq!((t.head.0.as_str(), t.numbers[2].1.as_str(), t.numbers[3].1.as_str()), ("返事なし", "1/2", "1"));
+        link.range.ping(11_000, true);
+        link.range.timeout(13_000);
+        link.range.settle(true);
+        assert_eq!(head(&link).head.0, "混雑");
+        link.range.run(false);
+        assert_eq!(head(&link).head.0, "停止中");
+    }
+
+    #[test]
+    fn input_line_stays_in_its_place() {
+        for size in SIZES {
             for s in ["a", &"x".repeat(120)] {
-                let mut d = Checked { size, area: input_area(size), ink: 0 };
+                let mut d = Checked { size, area: input_area(size), pixels: 0 };
                 draw_input(&mut d, &typed(s));
-                assert!(d.ink > 0);
+                assert!(d.pixels > 0);
             }
         }
     }
 
     #[test]
-    fn throughput_test_fits() {
+    fn throughput_lines_fit() {
         let report = Report { end: End::Done, sent: 6, ok: 6, elapsed_ms: 18_144, rssi: Some(-110), rtt_ms: Some(3024) };
         assert_eq!(bench_lines(Shown::Idle(Some(report))), ["片道521 合計1042 bps", "6/6 -110dBm 往復3024ms"]);
         let nothing = Report { ok: 0, rssi: None, rtt_ms: None, ..report };
@@ -574,39 +831,31 @@ mod tests {
             Shown::Idle(None),
             Shown::Starting,
             Shown::Running { over: 6, ok: 6 },
-            Shown::Idle(Some(report)),
             Shown::Idle(Some(nothing)),
             Shown::Idle(Some(Report { end: End::Cancelled, ..report })),
             Shown::Idle(Some(Report { end: End::Failed, sent: 0, ..nothing })),
         ];
-        let mut link = answered();
-        for chat in [false, true] {
-            if chat {
-                (0..12).for_each(|_| link.say("あ".repeat(40), 0));
-            }
-            for (size, bench) in [Size::new(1280, 720), Size::new(720, 1280)].iter().flat_map(|s| shown.map(|b| (*s, b))) {
-                for s in bench_lines(bench).iter().map(String::as_str).chain(["速度測定", "中止", KEY_HINT]) {
-                    assert_eq!(printable(s.as_bytes()), s);
-                }
-                let mut d = Checked { size, area: Rectangle::new(Point::zero(), size), ink: 0 };
-                View { bench, ..view(Usb::Connected, Sd::Missing, &link, 0) }.draw(&mut d);
-                let l = Layout::new(size, chat);
-                assert!(l.rest + 2 * LINE_H <= l.bench.1 && l.bench.1 <= l.button.1);
-                let b = l.button;
-                assert!(button_area(size).contains(Point::new(b.0 + b.2 / 2, b.1 + b.3 / 2)));
-            }
+        for s in shown.into_iter().flat_map(bench_lines) {
+            assert_eq!(printable(s.as_bytes()), s);
+            assert!(cells(&s) * CELL * 3 + 2 * MARGIN <= 720, "{s}");
         }
     }
 
     #[test]
-    fn typing_changes_only_the_input_line() {
-        let link = answered();
-        let v = |s: &str| View::new(Usb::Connected, Sd::Missing, &link, &Bench::new(3, 0), &typed(s), 0);
-        assert!(v("a") == v("ab") && v("") != v("a"));
+    fn texts_have_glyphs() {
+        let states = [State::Received, State::Queued, State::Sent, State::Delivered, State::Failed];
+        let labels = states.map(|s| label(s).0);
+        assert!(labels.iter().all(|s| cells(s) < 8));
+        for s in labels.iter().chain(&["かな英数ーっ、。ゃゅょぁぃぅぇぉ", "まだメッセージはありません", "新着送信待ち", "へping 返事なし往復"]) {
+            assert_eq!(printable(s.as_bytes()), *s);
+        }
+        assert_eq!(printable(b"A\x00\nB"), "A..B");
+        assert_eq!([0, 59, 60, 3599, 7200].map(|s| ago(s * 1000)), ["1分以内", "1分以内", "1分前", "59分前", "2時間前"]);
     }
 
     #[test]
-    fn wraps_by_width() {
+    fn cuts_and_wraps_by_width() {
+        assert_eq!(cut(&"家".repeat(80), 1280, 2), "家".repeat(38));
         assert_eq!(wrap(&"a".repeat(70), 1280), ["a".repeat(68), "aa".into()]);
         assert_eq!(wrap(&"家".repeat(40), 1280).len(), 2);
         assert_eq!(wrap("", 1280), [""]);
