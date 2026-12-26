@@ -2,34 +2,42 @@
 //! Pings home every 5 seconds, shows and logs whether the answer came, and
 //! writes a CSV row per ping to the microSD card. The logic and the screen
 //! are in `m5_common::lora`. No WiFi.
+//!
+//! The picture follows the accelerometer, except in the keyboard.
 
 #[allow(dead_code)]
 #[path = "../display.rs"]
 mod display;
+#[path = "../keyboard.rs"]
+mod keyboard;
 #[path = "../lora_serial.rs"]
 mod lora_serial;
 #[path = "../sdcard.rs"]
 mod sdcard;
 
 use std::path::Path;
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
-use m5_common::landscape::Landscape;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220;
 use m5_common::lora::frame::{Decoder, Rx};
 use m5_common::lora::range::{hex, Range};
 use m5_common::lora::screen::{Sd, Usb, View};
+use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
 use display::{Lcd, Offscreen, HEIGHT};
-use lora_serial::{LoraSerial, State, DONGLE};
+use keyboard::Keyboard;
+use lora_serial::{LoraReader, LoraSerial, State, DONGLE};
 
 extern "C" {
     fn tab5_rtc_read(time: *mut u8) -> sys::esp_err_t;
     fn tab5_rtc_write(time: *const u8) -> sys::esp_err_t;
+    fn tab5_imu_init() -> sys::esp_err_t;
+    fn tab5_imu_accel(xyz: *mut i16) -> sys::esp_err_t;
 }
 
 /// E220 addresses: the dongle in the Tab5, and the one at home. Set
@@ -42,13 +50,16 @@ const CHANNEL: u8 = 0;
 /// means it is over.
 const READ_MS: u32 = 50;
 const WRITE_MS: u32 = 500;
+/// The main loop's pace while nothing arrives.
+const LOOP_MS: u64 = 30;
+const TILT_EVERY_MS: u64 = 100;
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("lora_range: this dongle is address {SELF}, home is {HOME}, channel {CHANNEL}");
     let boot = Instant::now();
-    let now = || boot.elapsed().as_millis() as u64;
+    let now = move || boot.elapsed().as_millis() as u64;
 
     let mut lcd = Lcd::new()?;
     let mut canvas = Offscreen::new(0..HEIGHT as i32);
@@ -79,11 +90,21 @@ fn main() -> anyhow::Result<()> {
         e => log::info!("rtc: no usable time ({e:#x})"),
     }
 
-    let mut serial = LoraSerial::start(e220::BAUD).inspect_err(|e| log::error!("usb: {e}")).ok();
+    let has_imu = sys::esp!(unsafe { tab5_imu_init() }).inspect_err(|e| log::error!("imu: {e}")).is_ok();
+    let mut auto_turn = AutoTurn::new(KEYBOARD);
+    let mut next_tilt = 0;
+    let mut keyboard = Keyboard::new();
+
+    let (serial, received) = match LoraSerial::start(e220::BAUD) {
+        Ok((serial, reader)) => (Some(serial), Some(start_reader(reader, now)?)),
+        Err(e) => {
+            log::error!("usb: {e}");
+            (None, None)
+        }
+    };
     let mut decoder = Decoder::default();
-    let mut shown: Option<View> = None;
+    let mut shown: Option<(View, Turn)> = None;
     let mut last_usb = None;
-    let mut buf = [0u8; 512];
     loop {
         let usb = serial.as_ref().map_or(Usb::Failed, |s| usb_state(s.state()));
         if last_usb != Some(usb) {
@@ -91,28 +112,36 @@ fn main() -> anyhow::Result<()> {
             last_usb = Some(usb);
         }
 
-        // Drawing and the RTC wait while an answer may arrive: they would
-        // lengthen the measured round trip.
-        if !range.waiting() {
-            let view = View::new(usb, sd, &range, now());
-            if shown.as_ref() != Some(&view) {
-                view.draw(&mut Landscape(&mut canvas));
-                lcd.blit(&canvas);
-                if shown.is_none() {
-                    lcd.brightness(100)?;
-                }
-                shown = Some(view);
+        if keyboard.attached() {
+            auto_turn.lock(KEYBOARD);
+        } else if has_imu && now() >= next_tilt {
+            next_tilt = now() + TILT_EVERY_MS;
+            let (mut xyz, was) = ([0i16; 3], auto_turn.turn());
+            if unsafe { tab5_imu_accel(xyz.as_mut_ptr()) } == sys::ESP_OK && auto_turn.update(xyz, now()) != was {
+                log::info!("turn: {was:?} -> {:?}, acceleration {xyz:?}", auto_turn.turn());
             }
-            if let Some(unix) = range.clock.save_due(now()) {
-                match sys::esp!(unsafe { tab5_rtc_write(to_rtc(unix).as_ptr()) }) {
-                    Ok(()) => log::info!("rtc: set to {unix}"),
-                    Err(e) => log::warn!("rtc: {e}"),
-                }
+        }
+        // Nothing uses the keys yet; reading them notices an unplugged keyboard.
+        keyboard.poll(now());
+
+        let view = (View::new(usb, sd, &range, now()), auto_turn.turn());
+        if shown.as_ref() != Some(&view) {
+            view.0.draw(&mut Turned(&mut canvas, view.1));
+            lcd.blit(&canvas);
+            if shown.is_none() {
+                lcd.brightness(100)?;
+            }
+            shown = Some(view);
+        }
+        if let Some(unix) = range.clock.save_due(now()) {
+            match sys::esp!(unsafe { tab5_rtc_write(to_rtc(unix).as_ptr()) }) {
+                Ok(()) => log::info!("rtc: set to {unix}"),
+                Err(e) => log::warn!("rtc: {e}"),
             }
         }
 
-        let Some(serial) = &mut serial else {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        let (Some(serial), Some(received)) = (&serial, &received) else {
+            std::thread::sleep(Duration::from_millis(LOOP_MS));
             continue;
         };
         if let Some(ping) = range.ping(now(), usb == Usb::Connected) {
@@ -125,21 +154,25 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        let n = serial.read(&mut buf, READ_MS);
-        let at = now();
-        let mut row: Option<Row> = None;
-        let received = |rx: Rx| {
-            let (answered, line) = range.receive(rx, at);
-            log::info!("{line}");
-            row = row.or(answered);
-        };
-        if n > 0 {
-            decoder.feed(&buf[..n], received);
-        } else {
-            decoder.idle(received);
+        // Everything that arrived before this is taken in before the timeout.
+        let checked = now();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut next = received.recv_timeout(Duration::from_millis(LOOP_MS)).ok();
+        while let Some((at, bytes)) = next {
+            let out = |rx: Rx| {
+                let (answered, line) = range.receive(rx, at);
+                log::info!("{line}");
+                rows.extend(answered);
+            };
+            if bytes.is_empty() {
+                decoder.idle(out);
+            } else {
+                decoder.feed(&bytes, out);
+            }
+            next = received.try_recv().ok();
         }
-        // At most one ping is out at a time, so at most one row comes of it.
-        if let Some(row) = row.or_else(|| range.timeout(at)) {
+        rows.extend(range.timeout(checked));
+        for row in rows {
             log::info!("csv {}", row.csv());
             if let Some(csv) = &mut csv {
                 sd = match csv.push(&row) {
@@ -152,6 +185,28 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+}
+
+/// Receives in a thread of its own, noting the time, so that drawing and the
+/// SD card don't lengthen the measured round trip. An empty message is the
+/// pause after a packet.
+fn start_reader(
+    mut reader: LoraReader,
+    now: impl Fn() -> u64 + Send + 'static,
+) -> anyhow::Result<Receiver<(u64, Vec<u8>)>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("lora-rx".into()).stack_size(4096).spawn(move || {
+        let mut buf = [0u8; 512];
+        let mut in_packet = false;
+        loop {
+            let n = reader.read(&mut buf, READ_MS);
+            if n > 0 || in_packet {
+                let _ = tx.send((now(), buf[..n].to_vec()));
+            }
+            in_packet = n > 0;
+        }
+    })?;
+    Ok(rx)
 }
 
 fn usb_state(s: State) -> Usb {

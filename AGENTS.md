@@ -90,9 +90,14 @@ save you (and your user's tokens) from re-discovering it.
     (symptom: `send_op_cond` 0x107 and boot loops).
   - SDIO pin options in 2.x are `CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_*_SLOT_1`.
   - Bring WiFi up **before** mounting the microSD card; both use the SDMMC host.
-- Sideways screens (sketch, lora_range) draw through `m5_common::landscape`;
-  `TURN_LEFT` there is the one place that sets the direction, for drawing and
-  touch.
+- Turned screens (sketch, lora_range) draw through `m5_common::turn`;
+  `KEYBOARD` there is the one place that sets the direction in the keyboard,
+  for drawing and touch.
+- Accelerometer: BMI270 at 0x68 on the internal bus (`tab5_imu.c`). It needs a
+  configuration upload after power-on; Bosch's 328-byte one is enough. Axes
+  from M5Stack's drawing and demo (x to the panel's left, y to its top, z out
+  of the back) are **not confirmed on hardware**; signs are `X_LEFT` and
+  `Y_UP` in `turn.rs`.
 - microSD: enable LDO channel 4 at 3.3 V first; SDMMC0 4-bit
   (CMD 44, CLK 43, D0–D3 39–42).
 - Internal I2C bus: port 1, SDA 31 / SCL 32 (touch, IO expanders).
@@ -131,8 +136,9 @@ save you (and your user's tokens) from re-discovering it.
 
 ## USB-A host and LoRa dongle (lora_range app)
 
-Only built and host-tested so far. Everything here is from reading the
-schematic notes and driver sources; **nothing is confirmed on hardware**.
+Confirmed on hardware: USB-A power, the dongle, ping/pong (12 of 12 answered,
+323 ms round trip) and the clock sync. The rest is from the schematic notes
+and driver sources.
 
 - USB-A is the P4's high-speed OTG controller, the default of
   `usb_host_install`. USB-C is the separate USB Serial/JTAG, so logs should
@@ -151,8 +157,8 @@ schematic notes and driver sources; **nothing is confirmed on hardware**.
   at exactly that moment may reboot the board.
 - The E220 outputs payload + RSSI with no framing. A 50 ms pause ends a packet;
   within one, `lora::frame::Decoder` searches for magic + CRC.
-- The main loop draws and writes the CSV only while no ping is out, so neither
-  lengthens the measured round trip.
+- A thread receives and notes the time, so drawing and SD writes in the main
+  loop don't lengthen the measured round trip.
 - RTC: RX8130 at 0x32 on the internal bus (`tab5_rtc.c`). It holds UTC and a
   mark in the chip's RAM, because M5Stack's demo writes the month as 0 to 11.
   Backup charging is off until bits 4 and 5 of register 0x1F are set.

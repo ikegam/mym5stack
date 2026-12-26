@@ -22,16 +22,18 @@ pub enum State {
     Connected,
 }
 
-/// `&mut self` on `read` keeps it to one reader, as the C side requires.
 pub struct LoraSerial(());
+
+/// The receiving side; there is only one, as the C side requires.
+pub struct LoraReader(());
 
 impl LoraSerial {
     /// Powers the USB-A port and starts looking for the dongle. Works once
     /// per boot. Bring WiFi up before this, never after: powering the WiFi
     /// chip interrupts the port's 5 V.
-    pub fn start(baud: u32) -> Result<Self, sys::EspError> {
+    pub fn start(baud: u32) -> Result<(Self, LoraReader), sys::EspError> {
         sys::esp!(unsafe { lora_serial_start(baud) })?;
-        Ok(Self(()))
+        Ok((Self(()), LoraReader(())))
     }
 
     pub fn state(&self) -> State {
@@ -43,12 +45,14 @@ impl LoraSerial {
         }
     }
 
+    pub fn write(&self, bytes: &[u8], timeout_ms: u32) -> Result<(), sys::EspError> {
+        sys::esp!(unsafe { lora_serial_write(bytes.as_ptr(), bytes.len(), timeout_ms) })
+    }
+}
+
+impl LoraReader {
     /// Waits up to `timeout_ms` for data; 0 bytes if none came.
     pub fn read(&mut self, buf: &mut [u8], timeout_ms: u32) -> usize {
         unsafe { lora_serial_read(buf.as_mut_ptr(), buf.len(), timeout_ms) }
-    }
-
-    pub fn write(&self, bytes: &[u8], timeout_ms: u32) -> Result<(), sys::EspError> {
-        sys::esp!(unsafe { lora_serial_write(bytes.as_ptr(), bytes.len(), timeout_ms) })
     }
 }

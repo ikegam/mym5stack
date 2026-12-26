@@ -8,7 +8,6 @@ pub mod battery;
 pub mod dns;
 pub mod fb;
 pub mod japan_map;
-pub mod landscape;
 pub mod llm;
 pub mod lora;
 pub mod names;
@@ -20,6 +19,7 @@ pub mod rss;
 pub mod sketch;
 pub mod sniff;
 pub mod tab5_ui;
+pub mod turn;
 pub mod ui;
 pub mod weather;
 

@@ -111,9 +111,6 @@ make fwup BOARD=paper APP=sketch
 
 ## LoRa range test (Tab5, USB-A dongle)
 
-**Not run on hardware yet**: it builds, and the logic passes its host tests,
-but no Tab5 has been connected to a dongle with it.
-
 Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
 port. Every 5 s it pings the dongle at home, which answers with a pong (a
 separate program on a PC). The screen shows a huge OK or LOST (no answer in
@@ -136,10 +133,13 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 - The clock comes from the pongs. Until the first one, rows have
   `time_synced` = 0 and the RTC's time (or, if that was never set, the time
   since power-on). Do one ping near home before setting off.
+- The picture follows the accelerometer (not confirmed on hardware yet) and
+  stays as it is while the Tab5 lies flat. In the Tab5 Keyboard it is always
+  the keyboard's landscape.
 - Packets from other programs are shown at the bottom, with their RSSI. The
   16-byte ping/pong format is described in `common/src/lora/frame.rs`.
 - Preview the screen with
-  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost]`.
+  `cd common && cargo run --example lora_preview -- out.ppm [empty|data|ok|lost] [portrait]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 

@@ -54,6 +54,12 @@ esp_err_t tab5_ext5v_power(bool on);
 esp_err_t tab5_rtc_read(uint8_t time[7]);
 esp_err_t tab5_rtc_write(const uint8_t time[7]);
 
+/* Accelerometer (BMI270). Readings are in the chip's own axes, 16384 per g:
+ * with the screen facing you and the panel's native top edge up, x points
+ * left, y up and z away from you. */
+esp_err_t tab5_imu_init(void);
+esp_err_t tab5_imu_accel(int16_t xyz[3]);
+
 /* Tab5 Keyboard on ExtPort1 (I2C 0x6D, SDA G0 / SCL G1) in character mode.
  * ESP_ERR_NOT_FOUND when it is not attached. */
 esp_err_t tab5_keyboard_init(void);

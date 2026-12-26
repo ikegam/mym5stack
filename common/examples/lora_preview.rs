@@ -1,19 +1,19 @@
 //! Render the Tab5 LoRa range test screen to a PPM:
 //!
-//!   lora_preview out.ppm [empty|data|ok|lost]
+//!   lora_preview out.ppm [empty|data|ok|lost] [portrait]
 use std::convert::Infallible;
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use m5_common::lora::frame::{Kind, Packet, Rx};
 use m5_common::lora::range::Range;
-use m5_common::lora::screen::{Sd, Usb, View, HEIGHT, WIDTH};
+use m5_common::lora::screen::{Sd, Usb, View};
 
-struct Fb(Vec<Rgb565>);
+struct Fb(Vec<Rgb565>, Size);
 
 impl OriginDimensions for Fb {
     fn size(&self) -> Size {
-        Size::new(WIDTH as u32, HEIGHT as u32)
+        self.1
     }
 }
 
@@ -23,8 +23,8 @@ impl DrawTarget for Fb {
 
     fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, pixels: I) -> Result<(), Infallible> {
         for Pixel(p, c) in pixels {
-            if p.x >= 0 && p.y >= 0 && p.x < WIDTH && p.y < HEIGHT {
-                self.0[(p.y * WIDTH + p.x) as usize] = c;
+            if self.bounding_box().contains(p) {
+                self.0[p.y as usize * self.1.width as usize + p.x as usize] = c;
             }
         }
         Ok(())
@@ -57,10 +57,12 @@ fn main() {
             }
         }
     }
-    let mut fb = Fb(vec![Rgb565::BLACK; (WIDTH * HEIGHT) as usize]);
+    let portrait = args.iter().any(|a| a == "portrait");
+    let (w, h) = if portrait { (720, 1280) } else { (1280, 720) };
+    let mut fb = Fb(vec![Rgb565::BLACK; (w * h) as usize], Size::new(w, h));
     View::new(usb, sd, &range, 100_000).draw(&mut fb);
 
-    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
     for c in &fb.0 {
         ppm.extend([c.r() << 3 | c.r() >> 2, c.g() << 2 | c.g() >> 4, c.b() << 3 | c.b() >> 2]);
     }

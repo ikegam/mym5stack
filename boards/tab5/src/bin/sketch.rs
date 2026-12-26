@@ -11,6 +11,8 @@
 #[allow(dead_code)]
 #[path = "../display.rs"]
 mod display;
+#[path = "../keyboard.rs"]
+mod keyboard;
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -24,23 +26,20 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::uart::{config::Config, UartDriver, UartRxDriver, UartTxDriver};
 use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::sys;
-use m5_common::landscape::{self, Landscape};
 use m5_common::sketch::{
     self, Apply, Board, Decoder, Key, Mark, Msg, Session, Stroke, TextCursor, Tools, TAB5_TOOLBAR, TAB5_VIEW,
 };
+use m5_common::turn::{Turned, KEYBOARD};
 
 use display::Lcd;
+use keyboard::Keyboard;
 
 extern "C" {
     fn tab5_touch_init() -> sys::esp_err_t;
     fn tab5_touch_read(x: *mut u16, y: *mut u16) -> bool;
-    fn tab5_keyboard_init() -> sys::esp_err_t;
-    fn tab5_keyboard_read(modifier: *mut u8, buf: *mut u8, cap: i32) -> i32;
 }
 
 const POLL_MS: u32 = 8;
-/// Look for a keyboard this often while none is attached.
-const KEYBOARD_RETRY_MS: u64 = 5000;
 const CARET_BLINK_MS: u64 = 500;
 const PANEL: Size = Size::new(display::WIDTH, display::HEIGHT);
 
@@ -77,7 +76,7 @@ fn main() -> anyhow::Result<()> {
     let boot = Instant::now();
 
     clear_canvas(&mut lcd);
-    TAB5_TOOLBAR.draw(&mut Landscape(&mut lcd), &tools, None, Rgb565::from);
+    TAB5_TOOLBAR.draw(&mut Turned(&mut lcd, KEYBOARD), &tools, None, Rgb565::from);
     lcd.flush();
     lcd.brightness(80)?;
 
@@ -111,7 +110,7 @@ fn main() -> anyhow::Result<()> {
         }
 
         let (mut x, mut y) = (0u16, 0u16);
-        let touch = unsafe { tab5_touch_read(&mut x, &mut y) }.then(|| landscape::from_panel(Point::new(x as i32, y as i32), PANEL));
+        let touch = unsafe { tab5_touch_read(&mut x, &mut y) }.then(|| KEYBOARD.from_panel(Point::new(x as i32, y as i32), PANEL));
         match (touch, touch_in_canvas) {
             (Some(p), None) => {
                 let in_canvas = TAB5_VIEW.contains(p);
@@ -145,7 +144,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        for key in keyboard.poll(now) {
+        for key in keyboard.poll(now).iter().flat_map(|e| Key::parse(e)) {
             typed_at = now;
             if let Some(g) = cursor.key(key, tools.text_pen()) {
                 let m = Mark::Glyph(g);
@@ -171,7 +170,7 @@ fn main() -> anyhow::Result<()> {
         let link = Some(session.peer());
         if shown_link != link {
             shown_link = link;
-            TAB5_TOOLBAR.draw(&mut Landscape(&mut lcd), &tools, session.peer(), Rgb565::from);
+            TAB5_TOOLBAR.draw(&mut Turned(&mut lcd, KEYBOARD), &tools, session.peer(), Rgb565::from);
             dirty = sketch::union(dirty, toolbar_rect());
             log::info!("link: {:?}", session.peer());
         }
@@ -196,71 +195,15 @@ fn toolbar_rect() -> Rectangle {
 }
 
 fn clear_canvas(lcd: &mut Lcd) {
-    let _ = Landscape(lcd).fill_solid(&canvas_rect(), Rgb565::from(sketch::PAPER));
+    let _ = Turned(lcd, KEYBOARD).fill_solid(&canvas_rect(), Rgb565::from(sketch::PAPER));
 }
 
 fn draw(lcd: &mut Lcd, m: &Mark) -> Rectangle {
-    TAB5_VIEW.draw_mark(&mut Landscape(lcd), m, |c| Rgb565::from(sketch::PALETTE[c as usize]))
+    TAB5_VIEW.draw_mark(&mut Turned(lcd, KEYBOARD), m, |c| Rgb565::from(sketch::PALETTE[c as usize]))
 }
 
 fn to_panel(r: &Rectangle) -> Rectangle {
-    landscape::area_to_panel(r, PANEL)
-}
-
-/// The Tab5 Keyboard, looked for again every few seconds while absent.
-struct Keyboard {
-    attached: bool,
-    next_try: u64,
-}
-
-impl Keyboard {
-    fn new() -> Self {
-        let mut k = Self { attached: false, next_try: 0 };
-        k.try_init(0);
-        k
-    }
-
-    fn attached(&self) -> bool {
-        self.attached
-    }
-
-    fn try_init(&mut self, now: u64) {
-        self.next_try = now + KEYBOARD_RETRY_MS;
-        let was = self.attached;
-        self.attached = unsafe { tab5_keyboard_init() } == sys::ESP_OK;
-        if self.attached != was || now == 0 {
-            log::info!("keyboard: {}", if self.attached { "attached" } else { "not found" });
-        }
-    }
-
-    /// Keys pressed since the last call.
-    fn poll(&mut self, now: u64) -> Vec<Key> {
-        if !self.attached {
-            if now >= self.next_try {
-                self.try_init(now);
-            }
-            return Vec::new();
-        }
-        let mut keys = Vec::new();
-        // A few events per call at most, so a burst doesn't stall drawing.
-        for _ in 0..8 {
-            let (mut modifier, mut buf) = (0u8, [0u8; 10]);
-            let n = unsafe { tab5_keyboard_read(&mut modifier, buf.as_mut_ptr(), buf.len() as i32) };
-            if n < 0 {
-                log::warn!("keyboard: read failed, detached?");
-                self.attached = false;
-                self.next_try = now + KEYBOARD_RETRY_MS;
-                break;
-            }
-            if n == 0 {
-                break;
-            }
-            let bytes = &buf[..n as usize];
-            log::info!("key {:02x?} (modifier {modifier:02x})", bytes);
-            keys.extend(Key::parse(bytes));
-        }
-        keys
-    }
+    KEYBOARD.area_to_panel(r, PANEL)
 }
 
 /// Starts the UART reader and writer threads. Writes never block the UI:

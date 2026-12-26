@@ -1,5 +1,5 @@
-//! Range test screen (1280x720 landscape, RGB565): black on white and large,
-//! to be readable outdoors. `crate::landscape` turns it onto the panel.
+//! Range test screen (1280x720 or 720x1280, RGB565): black on white and
+//! large, to be readable outdoors. `crate::turn` puts it onto the panel.
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
@@ -9,16 +9,42 @@ use u8g2_fonts::{fonts, FontRenderer};
 
 use super::range::{hex, Range, RECENT};
 
-pub const WIDTH: i32 = 1280;
-pub const HEIGHT: i32 = 720;
-
 const MARGIN: i32 = 28;
 /// Width of an ASCII character of the 16 px font; kanji are twice as wide.
 const CELL: i32 = 8;
-/// The big word is on the left half, the numbers are on the right.
-const HALF: i32 = WIDTH / 2;
-/// Height of the big word and the numbers beside it.
-const TOP: i32 = 480;
+const STATUS_H: i32 = 80;
+
+/// Where things go, as x, y, width, height.
+struct Layout {
+    width: i32,
+    /// The big word.
+    head: Area,
+    /// Two by two numbers.
+    numbers: Area,
+    status: [Area; 2],
+    /// The rest, down to the bottom.
+    rest: i32,
+}
+
+type Area = (i32, i32, i32, i32);
+
+impl Layout {
+    fn new(size: Size) -> Self {
+        let width = size.width as i32;
+        if size.width > size.height {
+            let (half, top) = (width / 2, 480);
+            let status = [0, half].map(|x| (x, top + 10, half, STATUS_H));
+            Self { width, head: (0, 0, half, top), numbers: (half, 0, half, top), status, rest: 600 }
+        } else {
+            let status = [860, 950].map(|y| (0, y, width, STATUS_H));
+            Self { width, head: (0, 0, width, 440), numbers: (0, 430, width, 420), status, rest: 1060 }
+        }
+    }
+
+    /// The narrowest these areas get, for checking that texts fit.
+    #[cfg(test)]
+    const NARROWEST: i32 = 640;
+}
 
 const BG: Rgb565 = Rgb565::WHITE;
 const INK: Rgb565 = Rgb565::BLACK;
@@ -117,45 +143,45 @@ impl View {
         }
     }
 
-    pub fn draw<D: DrawTarget<Color = Rgb565>>(&self, d: &mut D) {
+    pub fn draw<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
+        let layout = Layout::new(d.size());
         d.clear(BG).ok();
         let (head, scale, color) = &self.head;
-        fill(d, 0, 0, HALF, TOP, *color);
-        let x = (HALF - cells(head) * CELL * scale) / 2;
-        text(d, head, x, 200 - 8 * scale, *scale, BG);
-        text(d, &self.under, MARGIN, 400, 3, BG);
+        fill(d, layout.head, *color);
+        let (x, y, w, h) = layout.head;
+        text(d, head, x + (w - cells(head) * CELL * scale) / 2, y + h * 2 / 5 - 8 * scale, *scale, BG);
+        text(d, &self.under, x + MARGIN, y + h - 80, 3, BG);
 
         let recent = format!("直近{RECENT}回");
         let numbers = [("Tab5 dBm", &self.tab5), ("家 dBm", &self.home), (&recent, &self.rate), ("連続LOST", &self.lost)];
-        for (i, (label, value)) in numbers.into_iter().enumerate() {
-            let i = i as i32;
-            let (x, y) = (HALF + i % 2 * HALF / 2 + MARGIN, 30 + i / 2 * TOP / 2);
+        let (x, y, w, h) = layout.numbers;
+        for (i, (label, value)) in (0..).zip(numbers) {
+            let (x, y) = (x + i % 2 * w / 2 + MARGIN, y + 30 + i / 2 * h / 2);
             text(d, label, x, y, 3, INK);
             text(d, value, x, y + 64, if cells(value) > 5 { 5 } else { 7 }, INK);
         }
 
         let (sd, sd_ok) = self.sd.label();
-        status(d, 0, &sd, sd_ok);
-        status(d, HALF, &self.clock.0, self.clock.1);
+        status(d, layout.status[0], &sd, sd_ok);
+        status(d, layout.status[1], &self.clock.0, self.clock.1);
 
         if let Some((line, hex)) = &self.other {
-            for (l, y) in [(line, 600), (hex, 650)] {
-                text(d, &cut(l, 2), MARGIN, y, 2, INK);
+            for (l, y) in [(line, layout.rest), (hex, layout.rest + 50)] {
+                text(d, &cut(l, layout.width, 2), MARGIN, y, 2, INK);
             }
         }
     }
 }
 
 /// A status line; one that needs attention is white on red.
-fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, s: &str, good: bool) {
-    let y = TOP + 10;
+fn status<D: DrawTarget<Color = Rgb565>>(d: &mut D, area: Area, s: &str, good: bool) {
     if !good {
-        fill(d, x, y, HALF, 80, BAD);
+        fill(d, area, BAD);
     }
-    text(d, s, x + MARGIN, y + 16, 3, if good { INK } else { BG });
+    text(d, s, area.0 + MARGIN, area.1 + 16, 3, if good { INK } else { BG });
 }
 
-fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, w: i32, h: i32, color: Rgb565) {
+fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, (x, y, w, h): Area, color: Rgb565) {
     d.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)), color).ok();
 }
 
@@ -174,9 +200,9 @@ fn cells(s: &str) -> i32 {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
-/// As much of `s` as fits on a line.
-fn cut(s: &str, scale: i32) -> String {
-    let mut left = (WIDTH - 2 * MARGIN) / (CELL * scale);
+/// As much of `s` as fits on a line across a screen of this width.
+fn cut(s: &str, width: i32, scale: i32) -> String {
+    let mut left = (width - 2 * MARGIN) / (CELL * scale);
     let fits = |c: &char| {
         left -= if c.is_ascii() { 1 } else { 2 };
         left >= 0
@@ -196,9 +222,10 @@ struct Scaled<'a, D> {
     scale: i32,
 }
 
-impl<D: DrawTarget<Color = Rgb565>> OriginDimensions for Scaled<'_, D> {
-    fn size(&self) -> Size {
-        Size::new((WIDTH / self.scale) as u32, (HEIGHT / self.scale) as u32)
+impl<D: DrawTarget<Color = Rgb565>> Dimensions for Scaled<'_, D> {
+    fn bounding_box(&self) -> Rectangle {
+        let all = self.d.bounding_box();
+        Rectangle::new((all.top_left - self.origin) / self.scale, all.size / self.scale as u32)
     }
 }
 
@@ -243,10 +270,10 @@ mod tests {
         for r in [&waiting, &guessed, &answered()] {
             for (usb, sd) in ALL_USB.iter().flat_map(|u| ALL_SD.map(|s| (*u, s))) {
                 let v = View::new(usb, sd, r, 0);
-                assert!(cells(&v.head.0) * CELL * v.head.1 <= HALF, "{}", v.head.0);
+                assert!(cells(&v.head.0) * CELL * v.head.1 <= Layout::NARROWEST, "{}", v.head.0);
                 for (s, scale) in [(&v.head.0, 0), (&v.under, 3), (&v.sd.label().0, 3), (&v.clock.0, 3)] {
                     assert_eq!(&printable(s.as_bytes()), s);
-                    assert!(MARGIN + cells(s) * CELL * scale <= HALF, "{s}");
+                    assert!(MARGIN + cells(s) * CELL * scale <= Layout::NARROWEST, "{s}");
                 }
             }
         }
@@ -263,9 +290,9 @@ mod tests {
 
     #[test]
     fn cuts_by_width() {
-        assert_eq!(cut(&"a".repeat(80), 2), "a".repeat(76));
-        assert_eq!(cut(&"家".repeat(80), 2), "家".repeat(38));
-        assert_eq!(cut("家", 2), "家");
+        assert_eq!(cut(&"a".repeat(80), 1280, 2), "a".repeat(76));
+        assert_eq!(cut(&"家".repeat(80), 1280, 2), "家".repeat(38));
+        assert_eq!(cut("家", 720, 2), "家");
     }
 
     #[test]
