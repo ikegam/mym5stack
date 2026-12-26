@@ -156,9 +156,12 @@ and driver sources.
 - The driver wraps some calls during open in `ESP_ERROR_CHECK`, so unplugging
   at exactly that moment may reboot the board.
 - The E220 outputs payload + RSSI with no framing. A 50 ms pause ends a packet;
-  within one, `lora::frame::Decoder` searches for magic + CRC.
+  within one, the `e220` crate's `protocol::Decoder` searches for magic + CRC.
 - A thread receives and notes the time, so drawing and SD writes in the main
   loop don't lengthen the measured round trip.
+- `e220::Modem` (its own crate, in the lora-e220 repository) is the only thing
+  that writes to the dongle. It refuses a packet while the one before is still
+  going out, by an estimate for the settings in `lora_range.rs`.
 - `lora::link::Link` decides everything that is sent: one packet at a time,
   none while an answer may come. Don't write to the dongle around it.
 - Typing redraws only the input line (`draw_input`, `Lcd::blit_area`); a full

@@ -51,6 +51,7 @@ fn main() {
                 let seq = range.ping(now, true).unwrap().seq;
                 if i == 4 || (state == "lost" && i > 16) {
                     range.timeout(now + 2000);
+                    range.settle(false);
                     continue;
                 }
                 let unix = 1_798_254_000 + i as u32 * 5;
@@ -69,6 +70,9 @@ fn main() {
                 now += 1000;
                 link.timeout(now);
                 link.next(now, true);
+                if link.wants_status() {
+                    link.status(Some(false), now);
+                }
                 if i == 0 {
                     link.receive(Rx::Packet(answer(Kind::Ack, 0), None), now);
                 }

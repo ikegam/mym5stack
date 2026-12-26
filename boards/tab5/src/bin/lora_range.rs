@@ -19,7 +19,6 @@ mod lora_serial;
 mod sdcard;
 
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use embedded_graphics::geometry::OriginDimensions;
@@ -27,17 +26,17 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
-use m5_common::lora::e220;
-use m5_common::lora::frame::{Decoder, Rx};
+use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
+use m5_common::lora::frame::Decoder;
 use m5_common::lora::input::{Input, Key};
-use m5_common::lora::link::Link;
+use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::range::hex;
 use m5_common::lora::screen::{draw_input, input_area, Sd, Usb, View};
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
 
 use display::{Lcd, Offscreen, HEIGHT};
 use keyboard::Keyboard;
-use lora_serial::{LoraReader, LoraSerial, State, DONGLE};
+use lora_serial::{LoraSerial, State, DONGLE};
 
 extern "C" {
     fn tab5_rtc_read(time: *mut u8) -> sys::esp_err_t;
@@ -50,20 +49,18 @@ extern "C" {
 /// LORA_SELF / LORA_HOME in `.env` or on the `make` command line.
 const SELF: u8 = address(option_env!("LORA_SELF"), 3);
 const HOME: u8 = address(option_env!("LORA_HOME"), 1);
-const CHANNEL: u8 = 0;
+/// What the dongle must be set to: 115200 baud, SF9/125 kHz, channel 0, Strict
+/// Mode with 100 ms for a free channel.
+const CONFIG: Config = Config::range_test(SELF as u16);
 
-/// The module sends a packet's bytes back to back, so this long a pause
-/// means it is over.
-const READ_MS: u32 = 50;
-const WRITE_MS: u32 = 500;
 /// The main loop's pace while nothing arrives.
-const LOOP_MS: u64 = 30;
+const LOOP_MS: u32 = 30;
 const TILT_EVERY_MS: u64 = 100;
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log::info!("lora_range: this dongle is address {SELF}, home is {HOME}, channel {CHANNEL}");
+    log::info!("lora_range: this dongle is address {SELF}, home is {HOME}, channel {}", CONFIG.channel);
     let boot = Instant::now();
     let now = move || boot.elapsed().as_millis() as u64;
 
@@ -104,19 +101,18 @@ fn main() -> anyhow::Result<()> {
     let mut next_tilt = 0;
     let mut keyboard = Keyboard::new();
 
-    let (serial, received) = match LoraSerial::start(e220::BAUD) {
-        Ok((serial, reader)) => (Some(serial), Some(start_reader(reader, now)?)),
+    let mut modem = match LoraSerial::start(CONFIG.baud.bps(), now) {
+        Ok(port) => Some(Modem::with_framer(port, CONFIG, Decoder::new(&CONFIG))?),
         Err(e) => {
             log::error!("usb: {e}");
-            (None, None)
+            None
         }
     };
-    let mut decoder = Decoder::default();
     let mut shown: Option<(View, Turn)> = None;
     let mut shown_input = Input::default();
     let mut last_usb = None;
     loop {
-        let usb = serial.as_ref().map_or(Usb::Failed, |s| usb_state(s.state()));
+        let usb = modem.as_ref().map_or(Usb::Failed, |m| usb_state(m.transport().state()));
         if last_usb != Some(usb) {
             log::info!("usb: {usb:?}");
             last_usb = Some(usb);
@@ -173,14 +169,18 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        let (Some(serial), Some(received)) = (&serial, &received) else {
-            std::thread::sleep(Duration::from_millis(LOOP_MS));
+        let Some(modem) = &mut modem else {
+            std::thread::sleep(Duration::from_millis(LOOP_MS as u64));
             continue;
         };
+        let mut rows: Vec<Row> = Vec::new();
         if let Some(tx) = link.next(now(), usb == Usb::Connected) {
             let packet = tx.encode();
-            match serial.write(&e220::fixed(HOME as u16, CHANNEL, &packet), WRITE_MS) {
-                Ok(()) => log::info!("tx {} hex={}", tx.name(), hex(&packet)),
+            // Everyone may listen to pings, to see where they still arrive. Only
+            // home answers, as they carry its address.
+            let address = if matches!(tx, Tx::Ping(_)) { BROADCAST } else { HOME as u16 };
+            match modem.send(now(), Target::Address { address, channel: CONFIG.channel }, &packet) {
+                Ok(_) => log::info!("tx {} hex={}", tx.name(), hex(&packet)),
                 Err(e) => {
                     log::warn!("tx {}: {e}", tx.name());
                     link.not_sent(&tx, now());
@@ -188,24 +188,43 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        // Everything that arrived before this is taken in before the timeout.
-        let checked = now();
-        let mut rows: Vec<Row> = Vec::new();
-        let mut next = received.recv_timeout(Duration::from_millis(LOOP_MS)).ok();
-        while let Some((at, bytes)) = next {
-            let out = |rx: Rx| {
-                let (answered, line) = link.receive(rx, at);
-                log::info!("{line}");
-                rows.extend(answered);
-            };
-            if bytes.is_empty() {
-                decoder.idle(out);
-            } else {
-                decoder.feed(&bytes, out);
+        if link.wants_status() {
+            match modem.ask_status(now(), MayLosePacket) {
+                Ok(()) => link.asked(),
+                Err(Error::Busy { .. }) => {} // next time around
+                Err(e) => {
+                    log::warn!("status: {e}");
+                    rows.extend(link.status(None, now()));
+                }
             }
-            next = received.try_recv().ok();
         }
-        rows.extend(link.timeout(checked));
+
+        // Everything that arrived before this is taken in before the timeout.
+        modem.wait(LOOP_MS);
+        let checked = now();
+        loop {
+            match modem.poll(checked) {
+                Ok(Some(Event::Received { at_ms, item })) => {
+                    let (answered, line) = link.receive(item, at_ms);
+                    log::info!("{line}");
+                    rows.extend(answered);
+                }
+                Ok(Some(Event::Status(s))) => {
+                    log::info!("status: {s:?}");
+                    rows.extend(link.status(s.carrier_sense_timeout(), now()));
+                }
+                Ok(Some(_)) => {
+                    log::warn!("status: no answer (is the dongle in Strict Mode?)");
+                    rows.extend(link.status(None, now()));
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("rx: {e}");
+                    break;
+                }
+            }
+        }
+        link.timeout(checked);
         for row in rows {
             log::info!("csv {}", row.csv());
             if let Some(csv) = &mut csv {
@@ -224,28 +243,6 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-}
-
-/// Receives in a thread of its own, noting the time, so that drawing and the
-/// SD card don't lengthen the measured round trip. An empty message is the
-/// pause after a packet.
-fn start_reader(
-    mut reader: LoraReader,
-    now: impl Fn() -> u64 + Send + 'static,
-) -> anyhow::Result<Receiver<(u64, Vec<u8>)>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new().name("lora-rx".into()).stack_size(4096).spawn(move || {
-        let mut buf = [0u8; 512];
-        let mut in_packet = false;
-        loop {
-            let n = reader.read(&mut buf, READ_MS);
-            if n > 0 || in_packet {
-                let _ = tx.send((now(), buf[..n].to_vec()));
-            }
-            in_packet = n > 0;
-        }
-    })?;
-    Ok(rx)
 }
 
 fn usb_state(s: State) -> Usb {

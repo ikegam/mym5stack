@@ -8,7 +8,7 @@ use super::csv::{Reply, Row};
 use super::frame::{split_rssi, Kind, Packet, Rx};
 
 pub const PING_EVERY_MS: u64 = 5000;
-/// A pong normally takes about 0.5 s (SF7, 125 kHz, 16-byte packets).
+/// A pong normally takes about 0.8 s (SF9, 125 kHz, 16-byte packets).
 pub const TIMEOUT_MS: u64 = 2000;
 /// After the dongle gets power, its LoRa module needs a moment to start.
 const FIRST_PING_MS: u64 = 1000;
@@ -29,6 +29,9 @@ pub struct Range {
     seq: u16,
     /// The ping being waited for: number and when it was sent.
     pending: Option<(u16, u64)>,
+    /// It has taken too long. It still needs its row, once it is known
+    /// whether it was sent at all: see `settle`.
+    expired: bool,
     recent: VecDeque<bool>,
     received: u32,
     pub clock: Clock,
@@ -47,6 +50,7 @@ impl Range {
             next_ping: None,
             seq: 0,
             pending: None,
+            expired: false,
             recent: VecDeque::new(),
             received: 0,
             clock: Clock::default(),
@@ -58,7 +62,12 @@ impl Range {
 
     /// Whether an answer may still come.
     pub fn waiting(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && !self.expired
+    }
+
+    /// Whether it is time for a ping.
+    pub fn due(&mut self, now: u64) -> bool {
+        now >= *self.next_ping.get_or_insert(now + FIRST_PING_MS)
     }
 
     /// Answered and total among the last pings.
@@ -73,14 +82,15 @@ impl Range {
             self.pending = None; // says nothing about the radio link
             return None;
         }
-        let due = *self.next_ping.get_or_insert(now + FIRST_PING_MS);
-        if now < due || self.waiting() {
+        if !self.due(now) || self.pending.is_some() {
             return None;
         }
+        let due = self.next_ping.unwrap_or(now);
         // Keeps the rhythm, but doesn't catch up after a long pause.
         self.next_ping = Some((due + PING_EVERY_MS).max(now + TIMEOUT_MS));
         self.seq = self.seq.wrapping_add(1);
         self.pending = Some((self.seq, now));
+        self.expired = false;
         Some(Packet::ping(self.me, self.home, self.seq, self.packet_time(now)))
     }
 
@@ -94,14 +104,25 @@ impl Range {
         self.pending = None;
     }
 
-    /// The row of a ping that has gone unanswered for too long. Call after
-    /// passing on everything received up to `now`.
-    pub fn timeout(&mut self, now: u64) -> Option<Row> {
-        let (seq, sent) = self.pending?;
-        if now < sent + TIMEOUT_MS {
-            return None;
+    /// Stops waiting for an answer that takes too long. Call after passing on
+    /// everything received up to `now`.
+    pub fn timeout(&mut self, now: u64) {
+        let Some((seq, sent)) = self.pending.filter(|_| !self.expired) else { return };
+        if now >= sent + TIMEOUT_MS {
+            self.expired = true;
+            // Already on the screen; counted when it is settled.
+            self.last = Some(self.row(seq, sent, None, false));
         }
-        self.pending = None;
+    }
+
+    /// The row of a ping that went unanswered. `busy`: the dongle never sent
+    /// it, which says nothing about the distance and doesn't count as lost.
+    pub fn settle(&mut self, busy: bool) -> Option<Row> {
+        let (seq, sent) = self.pending.take_if(|_| self.expired)?;
+        if busy {
+            self.last = Some(self.row(seq, sent, None, true));
+            return self.last;
+        }
         Some(self.finish(seq, sent, None))
     }
 
@@ -115,7 +136,7 @@ impl Range {
             self.other = Some(Other { payload, rssi });
             return (None, line);
         };
-        let Some((seq, sent)) = self.pending.filter(|&(seq, _)| seq == p.seq) else {
+        let Some((seq, sent)) = self.pending.filter(|&(seq, _)| seq == p.seq && !self.expired) else {
             line += " (late or repeated)";
             return (None, line);
         };
@@ -150,9 +171,13 @@ impl Range {
         }
         self.recent.push_back(reply.is_some());
         self.lost_in_a_row = if reply.is_some() { 0 } else { self.lost_in_a_row + 1 };
-        let row = Row { unix_ms: self.clock.unix_ms(sent), synced: self.clock.synced(), seq, reply };
+        let row = self.row(seq, sent, reply, false);
         self.last = Some(row);
         row
+    }
+
+    fn row(&self, seq: u16, sent: u64, reply: Option<Reply>, busy: bool) -> Row {
+        Row { unix_ms: self.clock.unix_ms(sent), synced: self.clock.synced(), seq, reply, busy }
     }
 }
 
@@ -198,6 +223,12 @@ mod tests {
         Packet { kind: Kind::Pong, from: 1, to: 3, seq, unix: T, home_rssi: Some(-90), home_count: 4 }
     }
 
+    /// Times out a ping that did go out.
+    fn lose(r: &mut Range, now: u64) -> Option<Row> {
+        r.timeout(now);
+        r.settle(false)
+    }
+
     /// A range test whose first ping went out at 1000.
     fn started() -> Range {
         let mut r = Range::new(3, 1);
@@ -213,10 +244,10 @@ mod tests {
         let (row, line) = r.receive(Rx::Packet(pong(1), Some(-80)), 1500);
         let reply = Reply { rssi_tab5: Some(-80), rssi_home: Some(-90), rtt_ms: 500, home_count: 4 };
         // Sent 250 ms before the middle of the second T.
-        assert_eq!(row, Some(Row { unix_ms: T as u64 * 1000 + 250, synced: true, seq: 1, reply: Some(reply) }));
+        assert_eq!(row, Some(Row { unix_ms: T as u64 * 1000 + 250, synced: true, seq: 1, reply: Some(reply), busy: false }));
         assert!(line.contains("PONG seq=1") && line.ends_with("(clock set)"), "{line}");
         assert!(!r.waiting());
-        assert_eq!(r.timeout(9000), None);
+        assert_eq!(lose(&mut r, 9000), None);
         // The next ping carries the time.
         assert_eq!(r.ping(6000, true), Some(Packet::ping(3, 1, 2, T + 5)));
     }
@@ -224,13 +255,25 @@ mod tests {
     #[test]
     fn lost_ping_and_its_late_answer() {
         let mut r = started();
-        assert_eq!(r.timeout(2999), None);
-        assert_eq!(r.timeout(3000), Some(Row { unix_ms: 1000, synced: false, seq: 1, reply: None }));
-        assert_eq!(r.timeout(3001), None);
+        assert_eq!(lose(&mut r, 2999), None);
+        assert_eq!(lose(&mut r, 3000), Some(Row { unix_ms: 1000, synced: false, seq: 1, reply: None, busy: false }));
+        assert_eq!(lose(&mut r, 3001), None);
         let (row, line) = r.receive(Rx::Packet(pong(1), Some(-80)), 3100);
         assert!(row.is_none() && line.ends_with("(late or repeated)"));
         assert!(!r.clock.synced());
         assert_eq!(r.lost_in_a_row, 1);
+    }
+
+    #[test]
+    fn a_ping_that_was_never_sent_is_not_lost() {
+        let mut r = started();
+        assert_eq!(r.settle(true), None); // the answer may still come
+        r.timeout(3000);
+        assert!(!r.waiting() && r.last.is_some_and(|l| !l.busy));
+        assert_eq!(r.ping(6000, true), None); // needs its row first
+        assert_eq!(r.settle(true), Some(Row { unix_ms: 1000, synced: false, seq: 1, reply: None, busy: true }));
+        assert_eq!((r.delivery(), r.lost_in_a_row, r.last.unwrap().busy), ((0, 0), 0, true));
+        assert_eq!(r.ping(6000, true).unwrap().seq, 2);
     }
 
     #[test]
@@ -249,14 +292,14 @@ mod tests {
         let mut r = started();
         for i in 1..10u64 {
             let due = 1000 + i * 5000;
-            r.timeout(due - 1);
+            lose(&mut r, due - 1);
             assert_eq!(r.ping(due - 1, true), None);
             assert!(r.ping(due + i, true).is_some()); // a little late each time
         }
         // A long pause isn't followed by a burst.
-        r.timeout(100_000);
+        lose(&mut r, 100_000);
         assert!(r.ping(100_000, true).is_some());
-        r.timeout(102_000);
+        lose(&mut r, 102_000);
         assert!(r.ping(102_000, true).is_some());
     }
 
@@ -264,12 +307,12 @@ mod tests {
     fn unplugging_is_not_a_loss() {
         let mut r = started();
         assert_eq!(r.ping(1500, false), None);
-        assert_eq!(r.timeout(9000), None);
+        assert_eq!(lose(&mut r, 9000), None);
         // Replugged: the module starts again, the numbers go on.
         assert_eq!(r.ping(10_000, true), None);
         assert_eq!(r.ping(11_000, true).unwrap().seq, 2);
         r.not_sent();
-        assert_eq!(r.timeout(20_000), None);
+        assert_eq!(lose(&mut r, 20_000), None);
         assert_eq!(r.delivery(), (0, 0));
     }
 
@@ -283,7 +326,7 @@ mod tests {
             if i <= 25 {
                 r.receive(Rx::Packet(pong(i), Some(-80)), now + 500);
             } else {
-                r.timeout(now + 2000);
+                lose(&mut r, now + 2000);
             }
         }
         assert_eq!((r.delivery(), r.lost_in_a_row), ((15, 20), 5));

@@ -121,11 +121,18 @@ a row, and the microSD and clock state. No WiFi.
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 ```
 
+- The modem driver is the `e220` crate from
+  [lora-e220](https://github.com/ikegam/lora-e220), which also runs on Linux.
+  To build with a local copy, run this and don't commit what it changes:
+  `cd common && cargo add e220 --path path/to/lora-e220/e220 --no-default-features`
 - `LORA_SELF` is the address of the dongle in the Tab5, `LORA_HOME` the one at
   home (0 to 255; also read from `.env`; default 3 and 1).
-- The dongle must already be set to 115200 8N1, fixed addressing and RSSI byte
-  on, channel 0, with both DIP switches ON (normal mode).
+- The dongle must already be set to 115200 8N1, SF9/125 kHz, fixed addressing
+  and RSSI byte on, channel 0, Strict Mode (registers 0x00 to 0x05 =
+  `00 <address> F0 21 00 C3`, 0x09 = `6C`, 0x0A = `60`), with both DIP switches ON (normal mode).
 - Plug it straight in; a hub won't work. USB-C stays free for flashing and logs.
+- "混雑" means the dongle didn't send the ping, because the channel was busy.
+  It has the result `busy` in the CSV and doesn't count as lost.
 - Insert a FAT32 microSD card before power-on. Each boot starts a new
   `lora-NNNN.csv`, one row per ping, written out at once. Without a card the
   test still runs, under a red "SDなし" line. A ping that never reached the
@@ -137,7 +144,7 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   stays as it is while the Tab5 lies flat. In the Tab5 Keyboard it is always
   the keyboard's landscape.
 - Packets from other programs are shown at the bottom, with their RSSI. The
-  packet formats are described in `common/src/lora/frame.rs`.
+  packet formats are described in the crate's `src/protocol.rs`.
 - Text messages (not run on hardware yet): with the Tab5 Keyboard attached,
   just type. Enter sends the line home, Backspace edits, Esc cancels, Tab
   switches between ASCII and romaji-to-hiragana. Up to 120 bytes (40 kana),

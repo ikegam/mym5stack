@@ -1,6 +1,11 @@
 //! Shares the dongle between the range test and text messages: one thing is
 //! sent at a time, and nothing new while an answer may still come. All times
 //! are ms since power-on.
+//!
+//! The dongle drops a packet when the channel stays busy for 100 ms. Whether
+//! that is why an answer is missing, only its status tells. But asking for
+//! that loses whatever the dongle is receiving, so it waits until the moment
+//! something else would be sent, which would lose it anyway.
 
 use std::collections::VecDeque;
 
@@ -9,12 +14,15 @@ use super::csv::{Note, Row};
 use super::frame::{Kind, Packet, Rx, Text};
 use super::range::Range;
 
-/// An acknowledgement needs about 0.2 s; nothing answers it.
-const ACK_QUIET_MS: u64 = 400;
+/// An acknowledgement needs up to 0.5 s (SF9); nothing answers it.
+const ACK_QUIET_MS: u64 = 600;
 /// After the dongle gets power, its LoRa module needs a moment to start.
 const START_MS: u64 = 1000;
 /// Pause after the dongle refused a message.
 const REFUSED_MS: u64 = 1000;
+/// Before trying again on a busy channel: at least this, and at most as much
+/// again, so that two senders don't keep colliding.
+const BUSY_MS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tx {
@@ -41,6 +49,22 @@ impl Tx {
     }
 }
 
+/// What was sent last, if no answer has shown that it went out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsure {
+    Ping,
+    Text,
+    Ack,
+}
+
+/// The question to the dongle for its status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    No,
+    Wanted,
+    Out,
+}
+
 pub struct Link {
     me: u8,
     home: u8,
@@ -50,6 +74,10 @@ pub struct Link {
     acks: VecDeque<(u16, Option<i16>)>,
     ready: Option<u64>,
     quiet_until: u64,
+    unsure: Option<Unsure>,
+    ask: Ask,
+    /// For random pauses.
+    random: u32,
     /// Messages for the log; the caller takes them out.
     pub notes: Vec<Note>,
 }
@@ -65,6 +93,9 @@ impl Link {
             acks: VecDeque::new(),
             ready: None,
             quiet_until: 0,
+            unsure: None,
+            ask: Ask::No,
+            random: first_seq as u32,
             notes: Vec::new(),
         }
     }
@@ -88,30 +119,73 @@ impl Link {
             self.chat.not_sent();
             self.acks.clear();
             self.ready = None;
+            self.unsure = None;
+            self.ask = Ask::No;
             return None;
         }
         let ready = *self.ready.get_or_insert(now + START_MS);
-        if self.range.waiting() || self.chat.waiting() || now < self.quiet_until {
+        if self.range.waiting() || self.chat.waiting() || now < self.quiet_until || self.ask != Ask::No {
+            return None;
+        }
+        if self.acks.is_empty() && !self.range.due(now) && (now < ready || !self.chat.due()) {
+            return None;
+        }
+        if self.unsure.is_some() {
+            self.ask = Ask::Wanted;
             return None;
         }
         if let Some((seq, home_rssi)) = self.acks.pop_front() {
             self.quiet_until = now + ACK_QUIET_MS;
+            self.unsure = Some(Unsure::Ack);
             let unix = self.range.packet_time(now);
             let ack = Packet { kind: Kind::Ack, from: self.me, to: self.home, seq, unix, home_rssi, home_count: 0 };
             return Some(Tx::Ack(ack));
         }
         if let Some(p) = self.range.ping(now, true) {
+            self.unsure = Some(Unsure::Ping);
             return Some(Tx::Ping(p));
         }
         if now < ready {
             return None;
         }
-        self.chat.next(now).map(Tx::Text)
+        let text = self.chat.next(now)?;
+        self.unsure = Some(Unsure::Text);
+        Some(Tx::Text(text))
+    }
+
+    /// Whether the dongle should be asked for its status now. Then call
+    /// `asked`, and `status` with the answer.
+    pub fn wants_status(&self) -> bool {
+        self.ask == Ask::Wanted
+    }
+
+    pub fn asked(&mut self) {
+        self.ask = Ask::Out;
+    }
+
+    /// Takes whether the last packet was dropped for a busy channel, `None` if
+    /// the dongle didn't say: the row of a ping that went unanswered.
+    pub fn status(&mut self, busy: Option<bool>, now: u64) -> Option<Row> {
+        self.ask = Ask::No;
+        let busy = busy == Some(true);
+        match self.unsure.take()? {
+            Unsure::Ping => self.range.settle(busy),
+            Unsure::Text => {
+                self.chat.settle(busy);
+                if busy {
+                    self.random = self.random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    self.quiet_until = now + BUSY_MS + (self.random >> 16) as u64 % BUSY_MS;
+                }
+                None
+            }
+            Unsure::Ack => None, // home repeats its message
+        }
     }
 
     /// `tx` could not be handed to the dongle. A lost acknowledgement needs
     /// nothing: home repeats its message.
     pub fn not_sent(&mut self, tx: &Tx, now: u64) {
+        self.unsure = None;
         match tx {
             Tx::Ping(_) => self.range.not_sent(),
             Tx::Text(_) => {
@@ -142,18 +216,26 @@ impl Link {
                 let mut line = self.range.log_line(&rx);
                 if !self.chat.ack(p.seq) {
                     line += " (late or repeated)";
+                } else if self.unsure == Some(Unsure::Text) {
+                    self.unsure = None;
                 }
                 (None, line)
             }
-            _ => self.range.receive(rx, now),
+            _ => {
+                let (row, line) = self.range.receive(rx, now);
+                if row.is_some() {
+                    self.unsure = None;
+                }
+                (row, line)
+            }
         }
     }
 
-    /// Ends what has gone unanswered for too long: the row of a lost ping.
-    /// Call after passing on everything received up to `now`.
-    pub fn timeout(&mut self, now: u64) -> Option<Row> {
+    /// Stops waiting for what has gone unanswered for too long. Call after
+    /// passing on everything received up to `now`.
+    pub fn timeout(&mut self, now: u64) {
         self.chat.timeout(now);
-        self.range.timeout(now)
+        self.range.timeout(now);
     }
 }
 
@@ -161,6 +243,18 @@ impl Link {
 mod tests {
     use super::super::chat::State;
     use super::*;
+
+    /// What is sent next by a dongle that always finds the channel free.
+    fn next(l: &mut Link, now: u64, connected: bool) -> Option<Tx> {
+        let tx = l.next(now, connected);
+        if !l.wants_status() {
+            return tx;
+        }
+        l.asked();
+        assert_eq!(l.next(now, connected), None);
+        l.status(Some(false), now);
+        l.next(now, connected)
+    }
 
     fn text(seq: u16, s: &str) -> Rx {
         Rx::Text(Text { from: 1, to: 3, seq, text: s.into() }, Some(-70))
@@ -174,8 +268,8 @@ mod tests {
     /// Ping 1 is out since 1000.
     fn started() -> Link {
         let mut l = Link::new(3, 1, 500);
-        assert_eq!(l.next(0, true), None);
-        assert!(matches!(l.next(1000, true), Some(Tx::Ping(_))));
+        assert_eq!(next(&mut l, 0, true), None);
+        assert!(matches!(next(&mut l, 1000, true), Some(Tx::Ping(_))));
         l
     }
 
@@ -183,16 +277,16 @@ mod tests {
     fn a_message_waits_for_the_ping_and_the_ping_for_the_message() {
         let mut l = started();
         l.say("hi".into(), 1100);
-        assert_eq!(l.next(1100, true), None);
+        assert_eq!(next(&mut l, 1100, true), None);
         assert!(l.receive(answer(Kind::Pong, 1), 1500).0.is_some());
         l.say("next".into(), 1500);
-        assert!(matches!(l.next(4000, true), Some(Tx::Text(t)) if t.seq == 500 && t.text == "hi"));
+        assert!(matches!(next(&mut l, 4000, true), Some(Tx::Text(t)) if t.seq == 500 && t.text == "hi"));
         // The next ping is due at 6000.
         l.timeout(6500);
-        assert_eq!(l.next(6500, true), None);
+        assert_eq!(next(&mut l, 6500, true), None);
         l.receive(answer(Kind::Ack, 500), 6600);
         assert_eq!(l.chat.messages().next().unwrap().state, State::Delivered);
-        assert!(matches!(l.next(6600, true), Some(Tx::Ping(p)) if p.seq == 2));
+        assert!(matches!(next(&mut l, 6600, true), Some(Tx::Ping(p)) if p.seq == 2));
     }
 
     /// Nobody answers: whatever is sent, the one before has timed out.
@@ -204,7 +298,7 @@ mod tests {
         let mut sent: Vec<(u64, Tx)> = Vec::new();
         for now in (0..60_000).step_by(50) {
             l.timeout(now);
-            if let Some(tx) = l.next(now, true) {
+            if let Some(tx) = next(&mut l, now, true) {
                 if let Some((at, last)) = sent.last() {
                     let wait = if matches!(last, Tx::Ping(_)) { 2000 } else { 3000 };
                     assert!(now - at >= wait, "{last:?} at {at}, {tx:?} at {now}");
@@ -224,20 +318,20 @@ mod tests {
         l.receive(answer(Kind::Pong, 1), 1500);
         for now in [2000, 3000] {
             l.receive(text(9, "come home"), now);
-            let Some(Tx::Ack(a)) = l.next(now, true) else { panic!() };
+            let Some(Tx::Ack(a)) = next(&mut l, now, true) else { panic!() };
             assert_eq!((a.kind, a.from, a.to, a.seq, a.home_rssi), (Kind::Ack, 3, 1, 9, Some(-70)));
         }
         assert_eq!(l.notes.len(), 1);
         assert_eq!((l.notes[0].sent, l.notes[0].synced, l.notes[0].text.as_str()), (false, true, "come home"));
         // The confirmation gets time to go out.
         l.say("ok".into(), 3010);
-        assert_eq!(l.next(3399, true), None);
-        assert!(matches!(l.next(3400, true), Some(Tx::Text(_))));
+        assert_eq!(next(&mut l, 3599, true), None);
+        assert!(matches!(next(&mut l, 3600, true), Some(Tx::Text(_))));
         // Home talks instead of confirming: answer it, then try again.
         l.receive(text(10, "hello?"), 4000);
         l.timeout(4000);
-        assert!(matches!(l.next(4000, true), Some(Tx::Ack(_))));
-        assert!(matches!(l.next(4400, true), Some(Tx::Text(_))));
+        assert!(matches!(next(&mut l, 4000, true), Some(Tx::Ack(_))));
+        assert!(matches!(next(&mut l, 4600, true), Some(Tx::Text(_))));
     }
 
     #[test]
@@ -255,15 +349,51 @@ mod tests {
         let mut l = started();
         l.receive(answer(Kind::Pong, 1), 1500);
         l.say("hi".into(), 1500);
-        assert!(matches!(l.next(1500, true), Some(Tx::Text(_))));
-        assert_eq!(l.next(1600, false), None);
+        assert!(matches!(next(&mut l, 1500, true), Some(Tx::Text(_))));
+        assert_eq!(next(&mut l, 1600, false), None);
         assert_eq!(l.chat.messages().next().unwrap().state, State::Queued);
-        assert_eq!(l.next(9000, true), None);
-        assert!(matches!(l.next(10_000, true), Some(Tx::Ping(_))));
+        assert_eq!(next(&mut l, 9000, true), None);
+        assert!(matches!(next(&mut l, 10_000, true), Some(Tx::Ping(_))));
         l.timeout(12_000);
-        let tx = l.next(12_000, true).unwrap();
+        let tx = next(&mut l, 12_000, true).unwrap();
         l.not_sent(&tx, 12_000);
-        assert_eq!(l.next(12_999, true), None);
-        assert_eq!(l.next(13_000, true), Some(tx));
+        assert_eq!(next(&mut l, 12_999, true), None);
+        assert_eq!(next(&mut l, 13_000, true), Some(tx));
+    }
+
+    /// The status is only asked for when something would be sent, never while
+    /// an answer may come.
+    #[test]
+    fn a_ping_on_a_busy_channel() {
+        let mut l = started();
+        for now in 1001..6000 {
+            l.timeout(now);
+            assert_eq!((l.next(now, true), l.wants_status()), (None, false), "{now}");
+        }
+        assert_eq!((l.next(6000, true), l.wants_status()), (None, true));
+        l.asked();
+        assert_eq!((l.next(6001, true), l.wants_status()), (None, false));
+        assert!(l.status(Some(true), 6010).unwrap().busy);
+        assert!(matches!(l.next(6010, true), Some(Tx::Ping(p)) if p.seq == 2));
+        // No status counts as lost, as without this.
+        l.timeout(8010);
+        assert_eq!((l.next(11_000, true), l.wants_status()), (None, true));
+        assert!(!l.status(None, 11_400).unwrap().busy);
+    }
+
+    #[test]
+    fn a_message_on_a_busy_channel_is_repeated_soon() {
+        let mut l = started();
+        l.receive(answer(Kind::Pong, 1), 1500);
+        l.say("hi".into(), 1500);
+        assert!(matches!(l.next(1500, true), Some(Tx::Text(_))));
+        l.timeout(4500);
+        assert_eq!((l.next(4500, true), l.wants_status()), (None, true));
+        assert_eq!(l.status(Some(true), 4510), None);
+        assert_eq!(l.next(4809, true), None);
+        assert!(matches!(l.next(5110, true), Some(Tx::Text(t)) if t.seq == 500));
+        // An answer makes the question unnecessary.
+        l.receive(answer(Kind::Ack, 500), 6000);
+        assert!(matches!(l.next(6000, true), Some(Tx::Ping(_))));
     }
 }

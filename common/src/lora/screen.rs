@@ -123,6 +123,7 @@ impl View {
             (Usb::Other { .. }, _) => ("別のUSB機器".into(), 7, BAD),
             (Usb::Connected, None) => ("待機中".into(), 10, INK),
             (Usb::Connected, Some(_)) if reply.is_some() => ("OK".into(), 18, GOOD),
+            (Usb::Connected, Some(l)) if l.busy => ("混雑".into(), 14, INK),
             (Usb::Connected, Some(_)) => ("LOST".into(), 18, BAD),
         };
         let under = match (usb, r.last) {
@@ -443,12 +444,21 @@ mod tests {
         assert_eq!((v.rate.as_str(), v.clock.0.as_str()), ("1/1", "時計 12:00 同期済み"));
         r.range.ping(6000, true);
         r.range.timeout(8000);
+        assert_eq!(view(Usb::Connected, sd, &r, 8000).head.0, "LOST");
+        r.range.settle(false);
         let v = view(Usb::Connected, sd, &r, 8000);
         assert_eq!((v.head.0.as_str(), v.tab5.as_str(), v.home.as_str()), ("LOST", "--", "--"));
         assert_eq!((v.rate.as_str(), v.lost.as_str()), ("1/2", "1"));
         assert_eq!(view(Usb::Empty, sd, &r, 8000).head.0, "USB未接続");
         // Nothing to redraw until something changes.
         assert_eq!(v, view(Usb::Connected, sd, &r, 9000));
+        r.range.ping(11_000, true);
+        r.range.timeout(13_000);
+        r.range.settle(true);
+        let v = view(Usb::Connected, sd, &r, 13_000);
+        assert_eq!((v.head.0.as_str(), v.rate.as_str(), v.lost.as_str()), ("混雑", "1/2", "1"));
+        assert!(cells(&v.head.0) * CELL * v.head.1 <= Layout::NARROWEST);
+        assert_eq!(printable(v.head.0.as_bytes()), v.head.0);
     }
 
     fn typed(s: &str) -> Input {

@@ -25,8 +25,10 @@ pub struct Row {
     pub unix_ms: u64,
     pub synced: bool,
     pub seq: u16,
-    /// `None` = lost.
+    /// `None` = lost, or never sent.
     pub reply: Option<Reply>,
+    /// The dongle didn't send it, because the channel was busy.
+    pub busy: bool,
 }
 
 impl Row {
@@ -35,7 +37,7 @@ impl Row {
         let dbm = |v: Option<i16>| v.map_or(String::new(), |v| v.to_string());
         match self.reply {
             Some(r) => format!("{start},ok,{},{},{},{}", dbm(r.rssi_tab5), dbm(r.rssi_home), r.rtt_ms, r.home_count),
-            None => format!("{start},lost,,,,"),
+            None => format!("{start},{},,,,", if self.busy { "busy" } else { "lost" }),
         }
     }
 }
@@ -146,8 +148,9 @@ mod tests {
         synced: true,
         seq: 41,
         reply: Some(Reply { rssi_tab5: Some(-92), rssi_home: Some(-95), rtt_ms: 812, home_count: 40 }),
+        busy: false,
     };
-    const LOST: Row = Row { unix_ms: 1_767_225_605_000, synced: true, seq: 42, reply: None };
+    const LOST: Row = Row { unix_ms: 1_767_225_605_000, synced: true, seq: 42, reply: None, busy: false };
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("m5-lora-{}-{name}", std::process::id()));
@@ -162,7 +165,9 @@ mod tests {
         assert_eq!(LOST.csv(), "1767225605000,1,42,lost,,,,");
         let no_rssi = Reply { rssi_tab5: None, rssi_home: None, rtt_ms: 5, home_count: 0 };
         assert_eq!(Row { synced: false, reply: Some(no_rssi), ..OK }.csv(), "1767225600000,0,41,ok,,,5,0");
-        for r in [OK, LOST] {
+        let busy = Row { busy: true, ..LOST };
+        assert_eq!(busy.csv(), "1767225605000,1,42,busy,,,,");
+        for r in [OK, LOST, busy] {
             assert_eq!(r.csv().split(',').count(), HEADER.split(',').count());
         }
     }

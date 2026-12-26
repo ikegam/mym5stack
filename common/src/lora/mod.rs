@@ -8,10 +8,12 @@
 pub mod chat;
 pub mod clock;
 pub mod csv;
-pub mod e220;
-pub mod frame;
 pub mod input;
 pub mod link;
 pub mod range;
 pub mod romaji;
 pub mod screen;
+
+/// The modem driver, which also has the packets.
+pub use ::e220;
+pub use ::e220::protocol as frame;

@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 
 use super::frame::Text;
 
-/// A message of 120 bytes and its acknowledgement take about 0.6 s (SF7,
-/// 125 kHz), or 1.5 s with SF9.
+/// A message of 120 bytes and its acknowledgement take about 1.5 s (SF9,
+/// 125 kHz).
 pub const ACK_TIMEOUT_MS: u64 = 3000;
 /// The first time and 3 retries.
 pub const TRIES: u32 = 4;
@@ -89,6 +89,11 @@ impl Chat {
         self.messages.iter_mut().find(|m| m.unfinished())
     }
 
+    /// Whether `next` has something to send, or to give up.
+    pub fn due(&self) -> bool {
+        !self.waiting() && self.messages.iter().any(Message::unfinished)
+    }
+
     /// The packet to send now, if there is one and none is out.
     pub fn next(&mut self, now: u64) -> Option<Text> {
         if self.waiting() {
@@ -104,10 +109,13 @@ impl Chat {
 
     /// The packet didn't get out, so the attempt doesn't count.
     pub fn not_sent(&mut self) {
-        if self.deadline.take().is_none() {
-            return;
+        if self.deadline.take().is_some() {
+            self.uncount();
         }
-        self.tries -= 1;
+    }
+
+    fn uncount(&mut self) {
+        self.tries = self.tries.saturating_sub(1);
         if self.tries == 0 {
             if let Some(m) = self.current() {
                 m.state = State::Queued;
@@ -125,9 +133,19 @@ impl Chat {
     pub fn timeout(&mut self, now: u64) {
         if self.deadline.is_some_and(|t| now >= t) {
             self.deadline = None;
-            if self.tries >= TRIES {
-                self.finish(State::Failed);
-            }
+        }
+    }
+
+    /// Call after a timeout, before the next try. `busy`: the dongle never
+    /// sent the packet, so the attempt doesn't count.
+    pub fn settle(&mut self, busy: bool) {
+        if self.waiting() {
+            return;
+        }
+        if busy {
+            self.uncount();
+        } else if self.tries >= TRIES {
+            self.finish(State::Failed);
         }
     }
 
@@ -196,7 +214,8 @@ mod tests {
             c.timeout(now + ACK_TIMEOUT_MS - 1);
             assert!(c.waiting());
             c.timeout(now + ACK_TIMEOUT_MS);
-            assert!(!c.waiting());
+            assert!(!c.waiting() && c.due());
+            c.settle(false);
         }
         assert_eq!((c.next(90_000), states(&c)), (None, vec![State::Failed]));
         assert!(!c.ack(7));
@@ -218,6 +237,18 @@ mod tests {
         c.timeout(3000);
         assert!(c.ack(7));
         assert_eq!(states(&c), [State::Delivered]);
+    }
+
+    #[test]
+    fn a_busy_channel_costs_no_try() {
+        let mut c = Chat::new(3, 1, 7);
+        c.queue("a".into());
+        for i in 0..20 {
+            assert_eq!(c.next(i * 5000).unwrap().seq, 7);
+            c.timeout(i * 5000 + 3000);
+            c.settle(true);
+        }
+        assert_eq!(states(&c), [State::Queued]);
     }
 
     #[test]
