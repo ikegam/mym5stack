@@ -1,11 +1,12 @@
-//! The run's CSV log: one row per ping, format in the parent project's
-//! `docs/log-format.md`.
+//! The run's CSV logs: one row per ping, and one per text message in a file
+//! of their own. The formats are in the parent project's `docs/log-format.md`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const HEADER: &str = "unix_ms,time_synced,seq,result,rssi_tab5_dbm,rssi_home_dbm,rtt_ms,home_count";
+pub const NOTES_HEADER: &str = "unix_ms,time_synced,direction,text";
 /// Rows kept for later while the card can't be written: about 80 minutes.
 const MAX_UNWRITTEN: usize = 1000;
 
@@ -39,10 +40,30 @@ impl Row {
     }
 }
 
+/// A text message, typed here (`sent`) or received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub unix_ms: u64,
+    pub synced: bool,
+    pub sent: bool,
+    pub text: String,
+}
+
+impl Note {
+    /// The text is always quoted, as it may contain commas and quotes.
+    pub fn csv(&self) -> String {
+        let text: String = self.text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let direction = if self.sent { "sent" } else { "received" };
+        format!("{},{},{direction},\"{}\"", self.unix_ms, self.synced as u8, text.replace('"', "\"\""))
+    }
+}
+
 /// A log file, on the card after every row.
 pub struct CsvLog {
     path: PathBuf,
-    /// `None` after an error: open it again before the next row.
+    header: &'static str,
+    /// `None` before the first note and after an error: open it before the
+    /// next row.
     file: Option<File>,
     unwritten: Vec<String>,
     pub rows: u32,
@@ -56,7 +77,15 @@ impl CsvLog {
         let path = dir.join(format!("lora-{:04}.csv", used.unwrap_or(0) + 1));
         let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
         write_line(&mut file, HEADER)?;
-        Ok(Self { path, file: Some(file), unwritten: Vec::new(), rows: 0 })
+        Ok(Self { path, header: HEADER, file: Some(file), unwritten: Vec::new(), rows: 0 })
+    }
+
+    /// The log of text messages that goes with this one, `notes-NNNN.csv`.
+    /// The file appears with the first message.
+    pub fn notes(&self) -> Self {
+        let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let path = self.path.with_file_name(name.replacen("lora", "notes", 1));
+        Self { path, header: NOTES_HEADER, file: None, unwritten: Vec::new(), rows: 0 }
     }
 
     pub fn path(&self) -> &Path {
@@ -65,11 +94,19 @@ impl CsvLog {
 
     /// Writes a row, and any that failed before. After an error the row is
     /// kept and tried again with the next one.
-    pub fn push(&mut self, row: &Row) -> io::Result<()> {
+    pub fn push(&mut self, row: String) -> io::Result<()> {
         if self.unwritten.len() == MAX_UNWRITTEN {
             self.unwritten.remove(0);
         }
-        self.unwritten.push(row.csv());
+        self.unwritten.push(row);
+        self.flush()
+    }
+
+    /// Writes the rows that failed before, if any.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if self.unwritten.is_empty() {
+            return Ok(());
+        }
         let result = self.write_all();
         if result.is_err() {
             self.file = None;
@@ -79,9 +116,10 @@ impl CsvLog {
 
     fn write_all(&mut self) -> io::Result<()> {
         if self.file.is_none() {
-            let mut f = OpenOptions::new().append(true).open(&self.path)?;
+            let mut f = OpenOptions::new().append(true).create(true).open(&self.path)?;
             // Ends a row that was cut off; readers skip the empty line.
-            write_line(&mut f, "")?;
+            let start = if f.metadata()?.len() == 0 { self.header } else { "" };
+            write_line(&mut f, start)?;
             self.file = Some(f);
         }
         let Some(file) = &mut self.file else { return Ok(()) };
@@ -136,7 +174,7 @@ mod tests {
         fs::write(dir.join("notes.txt"), "").unwrap();
         let mut log = CsvLog::create(&dir).unwrap();
         assert!(log.path().ends_with("lora-0008.csv"));
-        log.push(&OK).unwrap();
+        log.push(OK.csv()).unwrap();
         // Read back while still open.
         assert_eq!(fs::read_to_string(log.path()).unwrap(), format!("{HEADER}\n{}\n", OK.csv()));
         assert!(CsvLog::create(&dir).unwrap().path().ends_with("lora-0009.csv"));
@@ -147,17 +185,32 @@ mod tests {
     fn rows_survive_a_write_error() {
         let dir = temp_dir("error");
         let mut log = CsvLog::create(&dir).unwrap();
-        log.push(&OK).unwrap();
+        log.push(OK.csv()).unwrap();
         // The card stops accepting writes, in the middle of a row.
         let path = log.path().to_path_buf();
         OpenOptions::new().append(true).open(&path).unwrap().write_all(b"176722").unwrap();
         log.file = Some(File::open(&path).unwrap()); // read-only
-        assert!(log.push(&LOST).is_err());
+        assert!(log.push(LOST.csv()).is_err());
         assert_eq!(log.rows, 1);
-        log.push(&OK).unwrap();
+        log.push(OK.csv()).unwrap();
         assert_eq!(log.rows, 3);
         let want = format!("{HEADER}\n{}\n176722\n{}\n{}\n", OK.csv(), LOST.csv(), OK.csv());
         assert_eq!(fs::read_to_string(&path).unwrap(), want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn notes_have_their_own_file() {
+        let dir = temp_dir("notes");
+        let log = CsvLog::create(&dir).unwrap();
+        let mut notes = log.notes();
+        assert!(notes.path().ends_with("notes-0001.csv") && !notes.path().exists());
+        let note = Note { unix_ms: 1_767_225_600_000, synced: true, sent: true, text: "公園, \"北\"\n入口".into() };
+        notes.push(note.csv()).unwrap();
+        notes.push(Note { sent: false, synced: false, text: "OK".into(), ..note }.csv()).unwrap();
+        let want = "1767225600000,1,sent,\"公園, \"\"北\"\" 入口\"\n1767225600000,0,received,\"OK\"\n";
+        assert_eq!(fs::read_to_string(notes.path()).unwrap(), format!("{NOTES_HEADER}\n{want}"));
+        assert_eq!(fs::read_to_string(log.path()).unwrap(), format!("{HEADER}\n"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -171,9 +224,9 @@ mod tests {
         }
         let dir = temp_dir("ruby");
         let mut log = CsvLog::create(&dir).unwrap();
-        log.push(&OK).unwrap();
-        log.push(&LOST).unwrap();
-        log.push(&Row { synced: false, seq: 43, ..LOST }).unwrap();
+        log.push(OK.csv()).unwrap();
+        log.push(LOST.csv()).unwrap();
+        log.push(Row { synced: false, seq: 43, ..LOST }.csv()).unwrap();
         OpenOptions::new().append(true).open(log.path()).unwrap().write_all(b"17672256").unwrap();
         // Read as map.rb does, walking past both pings.
         let script = "rows = RangeLog.read_csv(ARGV[0], %w[unix_ms time_synced seq result rssi_tab5_dbm rssi_home_dbm])\n\

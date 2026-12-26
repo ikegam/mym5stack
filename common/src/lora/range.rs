@@ -56,8 +56,7 @@ impl Range {
         }
     }
 
-    /// Whether an answer may still come. Don't do anything slow meanwhile:
-    /// it would add to the measured round trip.
+    /// Whether an answer may still come.
     pub fn waiting(&self) -> bool {
         self.pending.is_some()
     }
@@ -82,8 +81,12 @@ impl Range {
         self.next_ping = Some((due + PING_EVERY_MS).max(now + TIMEOUT_MS));
         self.seq = self.seq.wrapping_add(1);
         self.pending = Some((self.seq, now));
-        let unix = if self.clock.synced() { (self.clock.unix_ms(now) / 1000) as u32 } else { 0 };
-        Some(Packet::ping(self.me, self.home, self.seq, unix))
+        Some(Packet::ping(self.me, self.home, self.seq, self.packet_time(now)))
+    }
+
+    /// The time for a packet; 0 while the clock isn't set from a pong.
+    pub fn packet_time(&self, now: u64) -> u32 {
+        if self.clock.synced() { (self.clock.unix_ms(now) / 1000) as u32 } else { 0 }
     }
 
     /// The ping could not be handed to the dongle, so it doesn't count.
@@ -105,23 +108,8 @@ impl Range {
     /// Takes something received: the row of the ping it answers, if any, and
     /// a line for the log.
     pub fn receive(&mut self, rx: Rx, now: u64) -> (Option<Row>, String) {
-        self.received += 1;
-        let (packet, payload, rssi) = match rx {
-            Rx::Packet(p, rssi) => (Some(p), p.encode().to_vec(), rssi),
-            Rx::Raw(b) => {
-                let (payload, rssi) = split_rssi(&b);
-                (None, payload.to_vec(), rssi)
-            }
-        };
-        let mut line = format!(
-            "rx #{} {} rssi={} len={} hex={} text={:?}",
-            self.received,
-            describe(packet.as_ref()),
-            rssi.map_or("none".into(), |r| format!("{r}dBm")),
-            payload.len(),
-            hex(&payload),
-            String::from_utf8_lossy(&payload),
-        );
+        let mut line = self.log_line(&rx);
+        let (packet, (payload, rssi)) = (if let Rx::Packet(p, _) = &rx { Some(*p) } else { None }, payload(&rx));
         let answer = packet.filter(|p| p.kind == Kind::Pong && p.from == self.home && p.to == self.me);
         let Some(p) = answer else {
             self.other = Some(Other { payload, rssi });
@@ -141,6 +129,21 @@ impl Range {
         (Some(self.finish(seq, sent, Some(reply))), line)
     }
 
+    /// Counts something received and describes it for the log.
+    pub fn log_line(&mut self, rx: &Rx) -> String {
+        self.received += 1;
+        let (payload, rssi) = payload(rx);
+        format!(
+            "rx #{} {} rssi={} len={} hex={} text={:?}",
+            self.received,
+            describe(rx),
+            rssi.map_or("none".into(), |r| format!("{r}dBm")),
+            payload.len(),
+            hex(&payload),
+            String::from_utf8_lossy(&payload),
+        )
+    }
+
     fn finish(&mut self, seq: u16, sent: u64, reply: Option<Reply>) -> Row {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -153,18 +156,31 @@ impl Range {
     }
 }
 
-fn describe(p: Option<&Packet>) -> String {
-    match p {
-        Some(p) if p.kind == Kind::Pong => format!(
-            "PONG seq={} from={} home_rssi={} home_count={} unix={}",
+fn payload(rx: &Rx) -> (Vec<u8>, Option<i16>) {
+    match rx {
+        Rx::Packet(p, rssi) => (p.encode().to_vec(), *rssi),
+        Rx::Text(t, rssi) => (t.encode(), *rssi),
+        Rx::Raw(b) => {
+            let (payload, rssi) = split_rssi(b);
+            (payload.to_vec(), rssi)
+        }
+    }
+}
+
+fn describe(rx: &Rx) -> String {
+    match rx {
+        Rx::Packet(p, _) if p.kind == Kind::Ping => format!("PING seq={} from={} unix={}", p.seq, p.from, p.unix),
+        Rx::Packet(p, _) => format!(
+            "{} seq={} from={} home_rssi={} home_count={} unix={}",
+            if p.kind == Kind::Pong { "PONG" } else { "ACK" },
             p.seq,
             p.from,
             p.home_rssi.map_or("none".into(), |r| format!("{r}dBm")),
             p.home_count,
             p.unix
         ),
-        Some(p) => format!("PING seq={} from={} unix={}", p.seq, p.from, p.unix),
-        None => "DATA".into(),
+        Rx::Text(t, _) => format!("TEXT seq={} from={}", t.seq, t.from),
+        Rx::Raw(_) => "DATA".into(),
     }
 }
 

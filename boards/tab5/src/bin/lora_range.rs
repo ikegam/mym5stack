@@ -175,7 +175,7 @@ fn main() -> anyhow::Result<()> {
         for row in rows {
             log::info!("csv {}", row.csv());
             if let Some(csv) = &mut csv {
-                sd = match csv.push(&row) {
+                sd = match csv.push(row.csv()) {
                     Ok(()) => Sd::Logging { rows: csv.rows },
                     Err(e) => {
                         log::error!("sd: {e}");
