@@ -19,6 +19,18 @@ impl Key {
         if let [0x1b, _, ..] = event {
             return Vec::new();
         }
+        // The keyboard spells out its special keys: Enter arrives as "enter".
+        if event.len() > 1 && event.iter().all(u8::is_ascii_alphabetic) {
+            let key = match event.to_ascii_lowercase().as_slice() {
+                b"enter" | b"return" => Some(Key::Enter),
+                b"backspace" | b"back" | b"delete" | b"del" => Some(Key::Backspace),
+                b"esc" | b"escape" => Some(Key::Esc),
+                b"tab" => Some(Key::Tab),
+                b"space" => Some(Key::Char(' ')),
+                _ => None,
+            };
+            return key.into_iter().collect();
+        }
         let key = |&b: &u8| match b {
             b'\r' | b'\n' => Some(Key::Enter),
             0x08 | 0x7f => Some(Key::Backspace),
@@ -120,6 +132,10 @@ mod tests {
     fn keys_of_an_event() {
         assert_eq!(Key::parse(b"a"), [Key::Char('a')]);
         assert_eq!(Key::parse(b"\r\x08\x7f\t"), [Key::Enter, Key::Backspace, Key::Backspace, Key::Tab]);
+        assert_eq!(Key::parse(b"enter"), [Key::Enter]);
+        assert_eq!(Key::parse(b"Backspace"), [Key::Backspace]);
+        assert_eq!(Key::parse(b"up"), []);
+        assert_eq!(Key::parse(b"e"), [Key::Char('e')]);
         assert_eq!(Key::parse(b"\x1b"), [Key::Esc]);
         assert!(Key::parse(b"\x1b[A").is_empty());
         assert!(Key::parse("←".as_bytes()).is_empty());
