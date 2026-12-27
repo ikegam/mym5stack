@@ -1,11 +1,14 @@
 //! The Tab5 as station 10.220.0.N of the IP network over LoRa (`e220 net` on
-//! the computers): it answers pings and CoAP requests, and shows text sent to UDP
-//! port 5000. Nothing more, so it needs no IP stack.
+//! the computers), and fd0a:dc00:e220::ff:fe00:N with 6LoWPAN: it answers pings
+//! and CoAP requests, and shows text sent to UDP port 5000. Nothing more, so it
+//! needs no IP stack.
 
 use std::collections::VecDeque;
 
 use super::e220::coap::{self, printable, Handled, Post, Server};
 use super::e220::ip::{self, Assembler, Filter, Piece};
+use super::e220::protocol::{turn_ms, Kind, Packet, EVERYONE, SHORT_KNOWN, SIX_KNOWN};
+use super::e220::sixlowpan;
 use super::e220::{Config, GAP_MS};
 
 pub const NET: [u8; 3] = [10, 220, 0];
@@ -75,6 +78,9 @@ fn echo_request(me: u8, to: u8, id: [u8; 2], seq: u16) -> [u8; 28] {
 pub struct Host {
     filter: Filter,
     assembler: Assembler,
+    six: sixlowpan::Assembler,
+    /// The last packet came in the short form, so its sender knows that.
+    short: bool,
     server: Server,
     /// Longest radio packet.
     max: usize,
@@ -94,6 +100,8 @@ impl Host {
         Self {
             filter: Filter { net: NET, me: config.address as u8, ports: vec![PORT, coap::PORT] },
             assembler: Assembler::default(),
+            six: Default::default(),
+            short: false,
             server: Server::default(),
             max: config.max_payload(config.channel),
             id,
@@ -107,7 +115,15 @@ impl Host {
     /// Takes a payload without a format, without its RSSI. `status`: for those
     /// who ask.
     pub fn receive(&mut self, data: &[u8], now: u64, status: impl FnOnce() -> String) -> Taken {
-        let (from, packet) = match self.assembler.feed(data) {
+        let me = self.filter.me;
+        let whole = ip::lengthen(data, NET, me);
+        self.short = whole.is_some();
+        let piece = match whole {
+            Some((from, packet)) => Piece::Done { from, packet },
+            None if sixlowpan::sender(data).is_some() => self.six.feed(data, me),
+            None => self.assembler.feed(data),
+        };
+        let (from, packet) = match piece {
             Piece::Other => return Taken::Other,
             Piece::More => return Taken::More,
             Piece::Useless => return Taken::Done(None),
@@ -123,33 +139,61 @@ impl Host {
         if let Some(seq) = self.echo_answer(&packet) {
             return Taken::Done(Some(Got::Pong(from, seq)));
         }
-        let Some(d) = ip::datagram(&packet) else { return Taken::Done(None) };
-        if d.destination.1 == coap::PORT {
-            let Handled::Request { reply, post } = self.server.receive(now, d.source, d.data, &status()) else {
-                return Taken::Done(Some(Got::Answer(from, d.data.to_vec())));
+        let (source, port, data) = match (sixlowpan::datagram(&packet), ip::datagram(&packet)) {
+            (Some(d), _) => d,
+            (_, Some(d)) => (d.source.1, d.destination.1, d.data),
+            _ => return Taken::Done(None),
+        };
+        let six = ip::is_ipv6(&packet);
+        let reply_with = |data: &[u8]| {
+            if six {
+                let at = sixlowpan::address;
+                return sixlowpan::udp_packet((at(me), port), (at(from), source), data);
+            }
+            let at = |n| [NET[0], NET[1], NET[2], n];
+            ip::udp_packet((at(me), port), (at(from), source), data)
+        };
+        if port == coap::PORT {
+            // The first byte tells apart the two addresses of a station.
+            let peer = ([six as u8, 0, 0, from], source);
+            let Handled::Request { reply, post } = self.server.receive(now, peer, data, &status()) else {
+                return Taken::Done(Some(Got::Answer(from, data.to_vec())));
             };
-            if let Some(p) = reply.and_then(|r| ip::udp_packet(d.destination, d.source, &r)) {
+            if let Some(p) = reply.and_then(|r| reply_with(&r)) {
                 self.answer(from, &p, now);
             }
             return Taken::Done(Some(post.map_or(Got::Request(from), |p| Got::Post(from, p))));
         }
-        if d.destination.1 != PORT {
+        if port != PORT {
             return Taken::Done(None);
         }
-        let text = printable(d.data);
+        let text = printable(data);
         // Two stations that answer each other's answers would never stop.
-        if d.source.1 != PORT {
+        if source != PORT {
             let answer = if text.is_some() { ARRIVED } else { REFUSED };
-            if let Some(p) = ip::udp_packet(d.destination, d.source, answer.as_bytes()) {
+            if let Some(p) = reply_with(answer.as_bytes()) {
                 self.answer(from, &p, now);
             }
         }
         Taken::Done(text.map(|t| Got::Text(from, t)))
     }
 
+    /// Answers a ping below IP, and says in it what we understand, if asked.
+    pub fn pinged(&mut self, p: &Packet, rssi: Option<i16>, now: u64) {
+        let known = [SHORT_KNOWN, SIX_KNOWN].contains(&p.home_count);
+        let home_count = if known { p.home_count } else { 0 };
+        let pong = Packet { kind: Kind::Pong, from: self.filter.me, to: p.from, home_rssi: rssi, home_count, ..*p };
+        self.out = VecDeque::from([(p.from, pong.encode().to_vec())]);
+        self.send_at = now + if p.to == EVERYONE { turn_ms(self.filter.me) } else { GAP_MS };
+        self.pinging = false;
+    }
+
     /// The number of our ping that `packet` answers. The filter has checked the
     /// addresses, and the radio packet's CRC the rest.
     fn echo_answer(&self, packet: &[u8]) -> Option<u16> {
+        if ip::is_ipv6(packet) {
+            return None; // ours are IPv4
+        }
         let header = (*packet.first()? & 0xF) as usize * 4;
         let &[0, 0, _, _, a, b, hi, lo, ..] = packet.get(header..)? else { return None };
         (packet[9] == ICMP && [a, b] == self.echo_id).then_some(u16::from_be_bytes([hi, lo]))
@@ -172,8 +216,14 @@ impl Host {
     /// An answer that is still waiting is out of date by now.
     fn answer(&mut self, to: u8, packet: &[u8], now: u64) {
         self.id = self.id.wrapping_add(1);
-        let pieces = ip::split(packet, self.filter.me, self.id, self.max).unwrap_or_default();
-        self.out = pieces.into_iter().map(|p| (to, p)).collect();
+        let me = self.filter.me;
+        let pieces = if ip::is_ipv6(packet) {
+            sixlowpan::split(packet, me, to, self.id as u16, self.max)
+        } else {
+            let short = ip::shorten(packet, me, self.max).filter(|_| self.short);
+            short.map(|b| vec![b]).or_else(|| ip::split(packet, me, self.id, self.max))
+        };
+        self.out = pieces.unwrap_or_default().into_iter().map(|p| (to, p)).collect();
         self.send_at = now + GAP_MS;
         self.pinging = false;
     }
@@ -320,5 +370,44 @@ mod tests {
             assert!(!h.busy());
         }
         assert_eq!(h.receive(b"LBE12", 0, String::new), Taken::Other);
+    }
+
+    #[test]
+    fn ipv6_and_the_short_form() {
+        let mut h = host();
+        let (me, pc) = (sixlowpan::address(3), sixlowpan::address(1));
+        let post = Post { id: Some(1), written: 5, text: "公園".into() };
+        let p = sixlowpan::udp_packet((pc, 40000), (me, coap::PORT), &post.request(77)).unwrap();
+        for piece in sixlowpan::split(&p, 1, 3, 9, 197).unwrap() {
+            assert_eq!(h.receive(&piece, 100, String::new), Taken::Done(Some(Got::Post(1, post.clone()))));
+        }
+        let (to, b) = h.packet(100 + GAP_MS).unwrap();
+        let Piece::Done { from: 3, packet } = sixlowpan::Assembler::default().feed(b, 1) else { panic!() };
+        assert_eq!((to, sixlowpan::datagram(&packet)), (1, Some((coap::PORT, 40000, &[0x60, 0x44, 0, 77][..]))));
+        h.sent();
+
+        let p = ip::udp_packet(PC, (ME.0, coap::PORT), &post.request(78)).unwrap();
+        let short = ip::shorten(&p, 1, 197).unwrap();
+        assert!(matches!(h.receive(&short, 100, String::new), Taken::Done(Some(Got::Post(1, _)))));
+        let b = h.packet(100 + GAP_MS).unwrap().1.to_vec();
+        assert_eq!(&b[..2], b"LC");
+        let (from, back) = ip::lengthen(&b, NET, 1).unwrap();
+        assert_eq!((from, ip::datagram(&back).unwrap().data), (3, &[0x60, 0x44, 0, 78][..]));
+    }
+
+    #[test]
+    fn pings_below_ip() {
+        let mut h = host();
+        for (asked, told) in [(SIX_KNOWN, SIX_KNOWN), (SHORT_KNOWN, SHORT_KNOWN), (0, 0), (5, 0)] {
+            h.pinged(&Packet { home_count: asked, ..Packet::ping(2, 3, 7, 0) }, Some(-50), 0);
+            assert_eq!(h.packet(0), None);
+            let (to, b) = h.packet(GAP_MS).unwrap();
+            let p = Packet::decode(b).unwrap();
+            assert_eq!((to, p.kind, p.from, p.to, p.seq), (2, Kind::Pong, 3, 2, 7));
+            assert_eq!((p.home_rssi, p.home_count), (Some(-50), told));
+        }
+        h.pinged(&Packet::ping(2, EVERYONE, 7, 0), None, 0);
+        assert_eq!(h.packet(turn_ms(3) - 1), None, "not its turn");
+        assert_eq!(Packet::decode(h.packet(turn_ms(3)).unwrap().1).unwrap().from, 3);
     }
 }

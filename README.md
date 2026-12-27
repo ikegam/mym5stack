@@ -112,7 +112,8 @@ make fwup BOARD=paper APP=sketch
 ## LoRa network and range test (Tab5, USB-A dongle)
 
 Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
-port. The Tab5 is then 10.220.0.3 on the IP network over LoRa. No WiFi. Three
+port. The Tab5 is then 10.220.0.3 and fd0a:dc00:e220::ff:fe00:3 (6LoWPAN) on
+the IP network over LoRa. No WiFi. Three
 pages, chosen at the bottom:
 
 - **ネットワーク**: every station, whether it is there (オンライン), away (不在) or

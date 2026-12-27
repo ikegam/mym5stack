@@ -39,7 +39,7 @@ use m5_common::lora::csv::{CsvLog, Row};
 use m5_common::lora::e220::coap::{Outbox, Seen};
 use m5_common::lora::hosts::{Hosts, WAIT_MS};
 use m5_common::lora::e220::{Config, Error, Event, MayLosePacket, Modem, Target, BROADCAST};
-use m5_common::lora::frame::{split_rssi, Decoder, Rx};
+use m5_common::lora::frame::{split_rssi, Decoder, Kind, Rx, EVERYONE};
 use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::net::{Got, Host, Taken};
@@ -397,6 +397,16 @@ fn main() -> anyhow::Result<()> {
                     };
                     if let Some((from, rssi)) = sender {
                         hosts.heard(from, rssi, at_ms);
+                    }
+                    if let Rx::Packet(p, rssi) = &item {
+                        if p.kind == Kind::Ping && (p.to == SELF || p.to == EVERYONE) {
+                            log::info!("rx ping from={} seq={} rssi={rssi:?}", p.from, p.seq);
+                            hosts.note(format!("{}からping", hosts.name(p.from)), at_ms);
+                            host.pinged(p, *rssi, at_ms);
+                            link.heard_from(p.from, at_ms);
+                            link.ip_done(None, at_ms);
+                            continue;
+                        }
                     }
                     let (answered, line) = link.receive(item, at_ms);
                     log::info!("{line}");

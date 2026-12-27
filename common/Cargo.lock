@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "e220"
 version = "0.1.0"
-source = "git+https://github.com/ikegam/lora-e220.git?rev=22f0059f0d12e8d5922a1b7d9189be95d2a3d64c#22f0059f0d12e8d5922a1b7d9189be95d2a3d64c"
+source = "git+https://github.com/ikegam/lora-e220.git?rev=d64222badc5b6030517834d0d4b6b5e573ab67bb#d64222badc5b6030517834d0d4b6b5e573ab67bb"
 dependencies = [
  "coap-lite",
 ]
