@@ -1,11 +1,12 @@
 //! Render the screen of the Tab5 LoRa app to a PPM:
 //!
 //!   lora_preview out.ppm [empty|many] [portrait] [chat [lager]] [input]
-//!     [range [stopped|lost] [running|result]]
+//!     [range [stopped|lost] [running|result]] [range beacons] [records]
 use std::convert::Infallible;
 
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
+use m5_common::lora::beacons::Beacons;
 use m5_common::lora::bench::{Bench, ROUNDS};
 use m5_common::lora::frame::{Kind, Packet, Rx};
 use m5_common::lora::hosts::Hosts;
@@ -125,16 +126,27 @@ fn main() {
             input.key(Key::Char(c));
         });
     }
-    let page = if has("chat") {
+    let records: Vec<_> = ["beacon", "lora", "notes"].iter().flat_map(|k| (30..37).rev().map(move |n| (format!("{k}-{n:04}.csv"), 900 * n))).collect();
+    let page = if has("records") {
+        Page::Records
+    } else if has("chat") {
         Page::Messages
     } else if has("range") {
         Page::Range
     } else {
         Page::Network
     };
+    let mut beacons = Beacons::default();
+    if has("beacons") {
+        beacons.start(&link.range.clock, 10_000);
+        for i in 0..if has("empty") { 0 } else { 12 } {
+            let packet = m5_common::lora::e220::beacon::Beacon { value: 9, seq: i }.encode();
+            beacons.receive(&link.range.clock, &packet, Some(-138), 60_000 + i as u64 * 2000);
+        }
+    }
     let (w, h) = if has("portrait") { (720, 1280) } else { (1280, 720) };
     let mut fb = Fb(vec![Rgb565::BLACK; (w * h) as usize], Size::new(w, h));
-    View::new(Ui { page, peer }, 3, usb, sd, &hosts, &link, &bench, &input, now).draw(&mut fb);
+    View::new(Ui { page, peer }, 3, usb, sd, &hosts, &link, &bench, &beacons, &records, &input, now).draw(&mut fb);
     if input.is_open() {
         draw_input(&mut fb, &input);
     }

@@ -1,8 +1,8 @@
 //! Screen of the LoRa app (1280x720 or 720x1280, RGB565): black on white and
 //! large, to be readable outdoors. `crate::turn` puts it onto the panel.
 //!
-//! Three pages: the stations of the network, the messages with one of them, and
-//! the range test. That a station is away is normal and shown in grey; red is
+//! It is for measuring: the page with the tests comes first, then the records on
+//! the card, the stations of the network, and the messages with one of them. That a station is away is normal and shown in grey; red is
 //! only for what is wrong with this device.
 
 use embedded_graphics::pixelcolor::Rgb565;
@@ -11,6 +11,7 @@ use embedded_graphics::primitives::Rectangle;
 use u8g2_fonts::types::{FontColor, VerticalPosition};
 use u8g2_fonts::{fonts, FontRenderer};
 
+use super::beacons::Beacons;
 use super::bench::{Bench, End, Shown, ROUNDS};
 use super::chat::{Message, State};
 use super::hosts::{seconds, Hosts, Presence};
@@ -51,9 +52,11 @@ type Area = (i32, i32, i32, i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
+    /// The tests: there and back, throughput, beacon.
+    Range,
+    Records,
     Network,
     Messages,
-    Range,
 }
 
 /// What the user is looking at.
@@ -77,6 +80,8 @@ pub enum Action {
     Range,
     /// The same for the throughput test.
     Bench,
+    /// The same for listening to the beacon; stopping takes two taps.
+    Beacons,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,8 @@ struct Test {
     /// Label and value.
     numbers: [(String, String); 4],
     bench: Shown,
+    /// While listening to the beacon: whether the next tap stops it.
+    beacons: Option<bool>,
 }
 
 /// Everything shown but the input line; redraw when it changes.
@@ -134,6 +141,8 @@ pub struct View {
     sd: Option<String>,
     cards: Vec<Card>,
     log: Vec<String>,
+    /// The files on the card with their sizes, the newest first.
+    records: Vec<(String, u64)>,
     messages: Vec<Message>,
     hint: Option<String>,
     test: Option<Test>,
@@ -153,7 +162,7 @@ struct Button {
 
 impl View {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(ui: Ui, me: u8, usb: Usb, sd: Sd, hosts: &Hosts, link: &Link, bench: &Bench, input: &Input, now: u64) -> Self {
+    pub fn new(ui: Ui, me: u8, usb: Usb, sd: Sd, hosts: &Hosts, link: &Link, bench: &Bench, beacons: &Beacons, records: &[(String, u64)], input: &Input, now: u64) -> Self {
         let clock = &link.range.clock;
         // Japan time; minutes are enough to compare with a watch.
         let time = |at: u64| {
@@ -209,12 +218,16 @@ impl View {
             alert,
             sd,
             log: if ui.page == Page::Network { log.collect() } else { Vec::new() },
+            records: if ui.page == Page::Records { records.to_vec() } else { Vec::new() },
             messages: match (ui.page, peer) {
                 (Page::Messages, Some(c)) => c.messages().cloned().collect(),
                 _ => Vec::new(),
             },
             hint: hint.map(String::from).filter(|_| ui.page == Page::Messages),
-            test: (ui.page == Page::Range).then(|| Test::new(usb, &hosts.name(link.home()), link, bench)),
+            test: (ui.page == Page::Range).then(|| {
+                let test = Test::new(usb, &hosts.name(link.home()), link, bench);
+                if beacons.listening() { test.listening(usb, beacons, clock.is_set().then_some(&time), now) } else { test }
+            }),
             connected: usb == Usb::Connected,
             input: input.is_open(),
             cards,
@@ -244,13 +257,23 @@ impl View {
         let mut add = |area, label: String, scale, (fill, ink), action| {
             all.push(Button { area, label, scale, fill, ink, action });
         };
+        if let Some(stopping) = self.test.as_ref().and_then(|t| t.beacons) {
+            let label = if stopping { "もう一度押すと止まる" } else { "聞くのをやめる" };
+            add((MARGIN, bottom - BUTTON_H, w - 2 * MARGIN, BUTTON_H), label.into(), 3, (if stopping { BAD } else { INK }, BG), Action::Beacons);
+            return all;
+        }
         if !self.input {
             let unread: u32 = self.cards.iter().map(|c| c.unread).sum();
-            let messages = if unread > 0 { format!("新着 {unread}件") } else { "メッセージ".into() };
-            let tabs = [(Page::Network, "ネットワーク".into()), (Page::Messages, messages), (Page::Range, "距離試験".into())];
+            let messages = if unread > 0 { format!("新着{}件", unread.min(999)) } else { "文字".into() };
+            let tabs = [
+                (Page::Range, "測定".into()),
+                (Page::Records, "記録".into()),
+                (Page::Network, "局の一覧".into()),
+                (Page::Messages, messages),
+            ];
             for (i, (page, label)) in (0..).zip(tabs) {
                 let colors = if page == self.ui.page { (INK, BG) } else { (PALE, INK) };
-                let area = (w * i / 3 + 2, h - TABS_H, w * (i + 1) / 3 - w * i / 3 - 4, TABS_H);
+                let area = (w * i / 4 + 2, h - TABS_H, w / 4 - 4, TABS_H);
                 add(area, label, if wide { 3 } else { 2 }, colors, Action::Show(page));
             }
         }
@@ -288,20 +311,25 @@ impl View {
                     }
                 }
             }
+            Page::Records => {}
             Page::Range => {
                 if let (Some(t), false) = (&self.test, self.input) {
-                    let half = (w - 2 * MARGIN) / 2;
+                    let third = (w - 2 * MARGIN) / 3;
+                    let scale = if wide { 3 } else { 2 };
                     let on = |stop| match (stop, self.connected) {
                         (true, _) => (BAD, BG),
                         (_, true) => (INK, BG),
                         _ => (OFF, BG),
                     };
                     let y = bottom - BUTTON_H;
-                    let label = if t.running { "試験を止める" } else { "試験を始める" };
-                    add((MARGIN, y, half - 8, BUTTON_H), label.into(), 3, on(t.running), Action::Range);
+                    let label = if t.running { "往復を止める" } else { "往復" };
+                    add((MARGIN, y, third - 8, BUTTON_H), label.into(), scale, on(t.running), Action::Range);
                     let idle = matches!(t.bench, Shown::Idle(_));
-                    let label = if idle { "速度測定" } else { "測定を中止" };
-                    add((MARGIN + half + 8, y, half - 8, BUTTON_H), label.into(), 3, on(!idle), Action::Bench);
+                    let label = if idle { "速度" } else { "速度を中止" };
+                    add((MARGIN + third + 4, y, third - 8, BUTTON_H), label.into(), scale, on(!idle), Action::Bench);
+                    // Also without the dongle, which may come later.
+                    let area = (MARGIN + 2 * third + 8, y, third - 8, BUTTON_H);
+                    add(area, "ビーコン".into(), scale, (INK, BG), Action::Beacons);
                 }
             }
         }
@@ -334,6 +362,7 @@ impl View {
         }
         match self.ui.page {
             Page::Network => self.draw_network(d),
+            Page::Records => self.draw_records(d),
             Page::Messages => self.draw_messages(d),
             Page::Range => self.draw_test(d),
         }
@@ -371,6 +400,26 @@ impl View {
             }
             text(d, &cut(line, w, 2), MARGIN, y, 2, ink);
             y += LINE_H;
+        }
+    }
+
+    fn draw_records<D: DrawTarget<Color = Rgb565> + OriginDimensions>(&self, d: &mut D) {
+        let size = d.size();
+        let w = size.width as i32;
+        let (mut y, bottom) = self.middle(size);
+        text(d, "USB-CでPCにつなぎ make records で取り出す", MARGIN, y, 2, OFF);
+        y += LINE_H + 8;
+        if let Some(sd) = &self.sd {
+            text(d, sd, MARGIN, y, 2, BAD);
+            y += LINE_H;
+        }
+        let columns = if w > size.height as i32 { 2 } else { 1 };
+        let rows = (bottom - y) / LINE_H;
+        for (i, (name, bytes)) in (0..rows * columns).zip(&self.records) {
+            let x = MARGIN + i / rows * w / columns;
+            text(d, &fit(name, 20), x, y + i % rows * LINE_H, 2, INK);
+            let bytes = if *bytes < 10_000 { format!("{bytes}B") } else { format!("{}KB", bytes / 1000) };
+            text(d, &bytes, x + 21 * CELL * 2, y + i % rows * LINE_H, 2, OFF);
         }
     }
 
@@ -475,6 +524,36 @@ impl Test {
                 ("連続で返事なし".into(), r.lost_in_a_row.to_string()),
             ],
             bench: bench.shown(),
+            beacons: None,
+        }
+    }
+
+    /// The same page while listening to the beacon.
+    fn listening(self, usb: Usb, b: &Beacons, time: Option<&dyn Fn(u64) -> String>, now: u64) -> Self {
+        let head = match b.count {
+            _ if usb != Usb::Connected => ("待機中".into(), 8, OFF),
+            0 => ("聞いています".into(), 6, INK),
+            n => (format!("{n}回"), if n < 1000 { 12 } else { 8 }, GOOD),
+        };
+        let under = match b.last {
+            None => "ビーコンはまだ0回".into(),
+            Some(_) if b.confirmed => "ビーコン受信 値は確定".into(),
+            Some(_) => "ビーコン受信 値は未確定".into(),
+        };
+        let none = || String::from("--");
+        let at = b.last.map_or_else(none, |l| time.map_or_else(|| format!("{}分前", (now.saturating_sub(l.at) / 60_000).min(999)), |t| t(l.at)));
+        Self {
+            running: false,
+            head,
+            under,
+            numbers: [
+                ("値".into(), b.last.map_or_else(none, |l| l.beacon.value.to_string())),
+                ("最後の dBm".into(), b.last.and_then(|l| l.rssi).map_or_else(none, |r| r.to_string())),
+                ("最後の時刻".into(), at),
+                (format!("聞いた分 ほか{}", b.others.min(9999)), b.minutes(now).to_string()),
+            ],
+            bench: Shown::Idle(None),
+            beacons: Some(b.stopping(now)),
         }
     }
 }
@@ -641,7 +720,11 @@ mod tests {
 
     const ALL_USB: [Usb; 5] = [Usb::Failed, Usb::Empty, Usb::Opening, Usb::Other { vid: 1, pid: 2 }, Usb::Connected];
     const SIZES: [Size; 2] = [Size::new(1280, 720), Size::new(720, 1280)];
-    const PAGES: [Page; 3] = [Page::Network, Page::Messages, Page::Range];
+    const PAGES: [Page; 4] = [Page::Records, Page::Network, Page::Messages, Page::Range];
+
+    fn records() -> Vec<(String, u64)> {
+        (0..99).map(|i| (format!("a-longer-name-than-any-{i}.csv"), 1_234_567_890 >> (i % 31))).collect()
+    }
 
     /// A range test with one answered ping.
     fn answered() -> Link {
@@ -668,7 +751,7 @@ mod tests {
     }
 
     fn view(page: Page, usb: Usb, hosts: &Hosts, link: &Link, input: &Input, now: u64) -> View {
-        View::new(Ui { page, peer: 1 }, 3, usb, Sd::Missing, hosts, link, &Bench::new(3, 0), input, now)
+        View::new(Ui { page, peer: 1 }, 3, usb, Sd::Missing, hosts, link, &Bench::new(3, 0), &Beacons::default(), &records(), input, now)
     }
 
     /// Fails for anything drawn outside `area`.
@@ -809,6 +892,27 @@ mod tests {
         assert_eq!(head(&link).head.0, "混雑");
         link.range.run(false);
         assert_eq!(head(&link).head.0, "停止中");
+    }
+
+    #[test]
+    fn listening_leaves_only_the_way_out() {
+        use super::super::{clock::Clock, e220::beacon::Beacon};
+        let (h, link, clock) = (hosts(0), Link::new(3, 1, 0), Clock::default());
+        let mut b = Beacons::default();
+        b.start(&clock, 0);
+        for i in 0..3u16 {
+            for (size, usb) in SIZES.iter().flat_map(|s| ALL_USB.map(|u| (*s, u))) {
+                for now in [3000, 59_000_000] {
+                    let ui = Ui { page: Page::Range, peer: 1 };
+                    let v = View::new(ui, 3, usb, Sd::Missing, &h, &link, &Bench::new(3, 0), &b, &[], &Input::default(), now);
+                    check(&v, size);
+                    assert!(v.buttons(size).iter().map(|b| b.action).eq([Action::Beacons]));
+                }
+            }
+            b.receive(&clock, &Beacon { value: 15, seq: i }.encode(), Some(-141), 1000);
+            assert!(!b.stop(&clock, 2000 + 5000 * i as u64));
+            b.count += 5000 * i as u32;
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The run's CSV logs: one row per ping, and one per text message in a file
-//! of their own, and one per throughput test in another. The formats are in the parent project's `docs/log-format.md`.
+//! of their own, and one per throughput test in another. The formats are in the parent project's `spec/log-format.md`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -129,6 +129,11 @@ impl CsvLog {
         self.beside("bench", BENCH_HEADER)
     }
 
+    /// The same for the beacons of the one-way test, `beacon-NNNN.csv`.
+    pub fn beacons(&self) -> Self {
+        self.beside("beacon", super::beacons::HEADER)
+    }
+
     fn beside(&self, kind: &str, header: &'static str) -> Self {
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let path = self.path.with_file_name(name.replacen("lora", kind, 1));
@@ -203,7 +208,7 @@ mod tests {
         d
     }
 
-    /// The example in docs/log-format.md.
+    /// The example in spec/log-format.md.
     #[test]
     fn documented_rows() {
         assert_eq!(OK.csv(), "1767225600000,1,41,ok,-92,-95,812,40");
@@ -271,7 +276,7 @@ mod tests {
         assert!(log.path().ends_with("bench-0001.csv") && !log.path().exists());
         let report = Report { end: End::Done, sent: 6, ok: 6, elapsed_ms: 18_144, rssi: Some(-92), rtt_ms: Some(3024) };
         let row = BenchRow { unix_ms: 1_767_225_600_000, synced: true, report };
-        // The example in docs/log-format.md.
+        // The example in spec/log-format.md.
         log.push(row.csv()).unwrap();
         let none = Report { end: End::Cancelled, sent: 0, ok: 0, elapsed_ms: 0, rssi: None, rtt_ms: None };
         log.push(BenchRow { report: none, ..row }.csv()).unwrap();

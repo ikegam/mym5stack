@@ -113,21 +113,27 @@ make fwup BOARD=paper APP=sketch
 
 Plug an E220-900T22S USB dongle (CH340, `1a86:7523`) into the Tab5's USB-A
 port. The Tab5 is then 10.220.0.3 and fd0a:dc00:e220::ff:fe00:3 (6LoWPAN) on
-the IP network over LoRa. No WiFi. Three
-pages, chosen at the bottom:
+the IP network over LoRa. No WiFi. It is a test instrument: it starts with the
+tests and sends nothing unasked beside them. Four pages, chosen at the bottom:
 
-- **ネットワーク**: every station, whether it is there (オンライン), away (不在) or
+- **局の一覧**: every station, whether it is there (オンライン), away (不在) or
   not heard yet (未確認), its RSSI and round trip, and what happened lately. A
   station that is away is nothing unusual and shown in grey; red is only for
-  this device's own faults. It pings each station every 30 s (60 s while away),
+  this device's own faults. While this page or the next is open, it pings each
+  station every 30 s (60 s while away),
   or when ping is tapped. Unknown stations are added when they are heard.
-- **メッセージ**: with the station chosen at the top, typed on the Tab5 Keyboard or
+- **文字**: with the station chosen at the top, typed on the Tab5 Keyboard or
   picked from four phrases. They go by CoAP and wait on the card
   (`outbox.txt`, `outbox-N.txt` for others than home, up to 32 each) until that
   station has them, also over a restart. A computer needs `e220 home` to take them.
-- **距離試験**: only while switched on, pings home every 5 s and logs each. Home
+- **記録**: the files on the card, newest first.
+- **測定**, the first one. **往復**: only while switched on, pings home every 5 s and logs each. Home
   needs `e220 home`. Shows a huge OK or 返事なし (no answer in 2 s), the RSSI at
   both ends, the deliveries out of the last 20 pings and misses in a row.
+  **速度**: see below. **ビーコン**: only listens for the beacon of the one-way test
+  and sends nothing, for a Tab5 in a bag. The screen goes dark after a minute, a
+  tap lights it, and two taps within 4 s stop it. It goes on after a restart
+  while there is a card, and writes `beacon-NNNN.csv`.
 
 Others reach it by `ping`, `coap://10.220.0.3` with `/msg` (POST text) and
 `/status`, and text to UDP port 5000.
@@ -136,8 +142,10 @@ Others reach it by `ping`, `coap://10.220.0.3` with `/msg` (POST text) and
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 ```
 
-- `make fwup APP=sd_dump` prints the card's CSV files over USB, to read the log
-  without taking the card out. Flash `lora_range` again afterwards.
+- `make records OUT=dir` copies the card's CSV files over USB-C while the app
+  runs, also during a test (needs Ruby; about 1 s a file). `ruby
+  tools/lora_records.rb ls`, `beacon on` and `beacon off` work too.
+  `make fwup APP=sd_dump` still prints them all if the app doesn't run.
 - The modem driver is the `e220` crate from
   [lora-e220](https://github.com/ikegam/lora-e220), which also runs on Linux.
   To build with a local copy, run this and don't commit what it changes:
@@ -168,12 +176,12 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
   switches between ASCII and romaji-to-hiragana. Up to 120 bytes (40 kana),
   待ち, 送信中, then 届いた or 失敗. Messages from others appear with or without the keyboard. Every message is
   also a row in `notes-NNNN.csv` on the card, delivered or not.
-- Throughput test (not run on hardware yet): tap 速度測定, or press Enter on that page. Six 197-byte packets go home and back, about 20 s,
+- Throughput test (not run on hardware yet): tap 速度, or press Enter on that page. Six 197-byte packets go home and back, about 20 s,
   while pings and messages wait. The result is the payload rate each way and in
   both together, the echoes that came, their RSSI and the round trip, and a row
   in `bench-NNNN.csv`. Tap again to cancel. Needs a `home.rb` that knows it.
 - Preview the screen with `cd common && cargo run --example lora_preview --
-  out.ppm [empty|many] [portrait] [chat [lager]] [input] [range [stopped|lost] [running|result]]`.
+  out.ppm [empty|many] [portrait] [chat [lager]] [input] [range [stopped|lost] [running|result]] [range beacons] [records]`.
 
 ## News reader (M5Paper) — SparseXML from Rust
 

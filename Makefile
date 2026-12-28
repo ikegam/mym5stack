@@ -23,6 +23,8 @@ BOARD   ?= tab5
 PROFILE ?= release
 PORT    ?=
 BAUD    ?=
+# Where `make records` puts the files
+OUT     ?= lora-records
 MONITOR ?= 1
 # Which binary to build: empty = the board's main app, or a src/bin/ name (sketch, news, lora_range)
 APP     ?=
@@ -61,7 +63,7 @@ WITH_ENV = $(if $(ESP_ENV),. $(ESP_ENV) && ,)
 FLASH_OPTS = --chip $(CHIP) --partition-table $(PARTITIONS) --flash-size $(FLASH_SIZE) \
              $(if $(BOOTLOADER),--bootloader $(BOOTLOADER),)
 
-.PHONY: help setup build fwup flash monitor image erase info test preview llm-model clean distclean \
+.PHONY: help setup build fwup flash monitor image erase info records test preview llm-model clean distclean \
         fwup-tab5 fwup-paper build-tab5 build-paper build-all
 
 help:
@@ -72,6 +74,7 @@ help:
 	@echo "  fwup         build + flash + monitor (MONITOR=0 to skip monitor)"
 	@echo "  flash        flash the last build without rebuilding"
 	@echo "  monitor      open serial monitor"
+	@echo "  records      copy the LoRa records from the Tab5 (OUT=dir)"
 	@echo "  image        write a merged .bin (for web flashers / esptool)"
 	@echo "  erase        erase the whole flash"
 	@echo "  info         show chip/board info"
@@ -102,6 +105,10 @@ fwup: build flash
 flash:
 	@test -f $(ELF) || { echo "no firmware at $(ELF); run 'make build BOARD=$(BOARD)' first"; exit 1; }
 	espflash flash $(PORT_ARG) $(BAUD_ARG) $(FLASH_OPTS) $(MONITOR_ARG) $(ELF)
+
+# The Tab5's measurement records (APP=lora_range), over USB while it runs
+records:
+	ruby tools/lora_records.rb --port $(or $(PORT),/dev/ttyACM0) --out $(OUT)
 
 monitor:
 	espflash monitor $(PORT_ARG) --chip $(CHIP) $(if $(wildcard $(ELF)),--elf $(ELF),)

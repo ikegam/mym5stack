@@ -1,9 +1,13 @@
 //! The Tab5 as a station of the IP network over LoRa, with an E220 dongle on
 //! its USB-A port. The logic and the screen are in `m5_common::lora`. No WiFi.
 //!
+//! It is a test instrument: it starts with the page of the tests and sends
+//! nothing that wasn't asked for. The records on the card can be fetched over
+//! USB-C with `make records`, also during a test.
+//!
 //! It is 10.220.0.N, N being its address: it answers pings and CoAP requests
-//! (/msg, /status), and shows text sent to UDP port 5000. It pings the other
-//! stations now and then and shows who is there.
+//! (/msg, /status), and shows text sent to UDP port 5000. While the page with
+//! the stations is open, it pings them now and then and shows who is there.
 //!
 //! Messages, typed on the Tab5 Keyboard or picked on the screen, go to the
 //! chosen station. They wait on the card until it has them, also over a restart.
@@ -11,6 +15,9 @@
 //! The range test pings home every 5 seconds while it is switched on and writes
 //! a CSV row per ping to the microSD card. Another button measures the
 //! throughput to home and back.
+//!
+//! A third one listens to the beacon of the one-way test, sends nothing
+//! meanwhile, and goes on after a restart. The screen goes dark in the bag.
 //!
 //! The picture follows the accelerometer, except in the keyboard.
 
@@ -33,6 +40,7 @@ use std::time::{Duration, Instant};
 use embedded_graphics::geometry::{OriginDimensions, Point};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys;
+use m5_common::lora::beacons::Beacons;
 use m5_common::lora::bench::Bench;
 use m5_common::lora::clock::{from_rtc, to_rtc};
 use m5_common::lora::csv::{CsvLog, Row};
@@ -44,6 +52,7 @@ use m5_common::lora::input::{Input, Key};
 use m5_common::lora::link::{Link, Tx};
 use m5_common::lora::net::{Got, Host, Taken};
 use m5_common::lora::range::hex;
+use m5_common::lora::records::{self, Command, Records};
 use m5_common::lora::screen::{draw_input, input_area, Action, Page, Sd, Ui, Usb, View, PHRASES};
 use m5_common::lora::store::Store;
 use m5_common::turn::{AutoTurn, Turn, Turned, KEYBOARD};
@@ -81,6 +90,9 @@ const TILT_EVERY_MS: u64 = 100;
 /// for the throughput test.
 const ENTER_PAUSE_MS: u64 = 1000;
 
+/// Is there while the Tab5 listens to the beacon.
+const LISTENING: &str = "/sd/listen.txt";
+
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
@@ -106,6 +118,9 @@ fn main() -> anyhow::Result<()> {
 
     let mut notes = csv.as_ref().map(CsvLog::notes);
     let mut bench_csv = csv.as_ref().map(CsvLog::bench);
+    let mut beacon_csv = csv.as_ref().map(CsvLog::beacons);
+    let mut beacons = Beacons::default();
+    let mut lit = true;
 
     let mut link = Link::new(SELF, HOME, unsafe { sys::esp_random() });
     link.range.run(false);
@@ -116,7 +131,7 @@ fn main() -> anyhow::Result<()> {
     // For each station the messages that wait, and the ids of those received.
     let mut stores: Vec<[Store; 2]> = Vec::new();
     let first = hosts.iter().map(|s| s.address).find(|&a| a != HOME).unwrap_or(HOME);
-    let mut ui = Ui { page: Page::Network, peer: first };
+    let mut ui = Ui { page: Page::Range, peer: first };
     let mut input = Input::default();
     let mut time = [0u8; 7];
     match unsafe { tab5_rtc_read(time.as_mut_ptr()) } {
@@ -129,6 +144,13 @@ fn main() -> anyhow::Result<()> {
         }
         e => log::info!("rtc: no usable time ({e:#x})"),
     }
+
+    if card.is_some() && Path::new(LISTENING).exists() {
+        log::info!("beacons: listening again");
+        beacons.start(&link.range.clock, now());
+    }
+    let mut console = Records::new(Path::new("/sd"));
+    let mut files = Vec::new();
 
     let has_imu = sys::esp!(unsafe { tab5_imu_init() }).inspect_err(|e| log::error!("imu: {e}")).is_ok();
     let mut auto_turn = AutoTurn::new(KEYBOARD);
@@ -180,11 +202,34 @@ fn main() -> anyhow::Result<()> {
         }
 
         // What was tapped is what the screen showed.
-        let tapped = touch.as_ref().and_then(Touch::take_tap).zip(shown.as_ref()).and_then(|((x, y), (view, turn))| {
+        // In the dark, it only brings back the light.
+        let tap = touch.as_ref().and_then(Touch::take_tap).filter(|_| beacons.touched(now()));
+        let tapped = tap.zip(shown.as_ref()).and_then(|((x, y), (view, turn))| {
             view.tapped(turn.from_panel(Point::new(x, y), lcd.size()), turn.size(lcd.size()))
         });
         if let Some(action) = tapped {
             log::info!("tap: {action:?}");
+        }
+        let mut typed = [0u8; 64];
+        let n = unsafe { sys::read(0, typed.as_mut_ptr().cast(), typed.len() as _) };
+        let mut print = |line: &str| println!("{line}");
+        let wanted = usize::try_from(n).ok().and_then(|n| console.input(&typed[..n], &mut print));
+        console.poll(&mut print);
+        if let Some(Command::Beacons(on)) = wanted {
+            println!("@beacon {}", if on { "on" } else { "off" });
+        }
+        let tapped = match wanted {
+            Some(Command::Beacons(on)) if on != beacons.listening() => {
+                if !on {
+                    beacons.stop(&link.range.clock, now()); // the first of two
+                }
+                ui.page = Page::Range;
+                Some(Action::Beacons)
+            }
+            _ => tapped,
+        };
+        if tapped == Some(Action::Show(Page::Records)) && card.is_some() {
+            files = records::list(Path::new("/sd")).inspect_err(|e| log::error!("sd: {e}")).unwrap_or_default();
         }
         match tapped {
             Some(Action::Show(page)) => ui.page = page,
@@ -195,10 +240,32 @@ fn main() -> anyhow::Result<()> {
                 let run = !link.range.running();
                 link.range.run(run);
             }
+            Some(Action::Beacons) if !beacons.listening() => {
+                link.range.run(false);
+                if bench.busy(now()) || bench.starting() {
+                    bench.toggle(now(), &link);
+                }
+                beacons.start(&link.range.clock, now());
+                if card.is_some() {
+                    if let Err(e) = std::fs::write(LISTENING, "1") {
+                        log::error!("sd: beacons: {e}");
+                        sd = Sd::Failed;
+                    }
+                }
+            }
+            Some(Action::Beacons) => {
+                if beacons.stop(&link.range.clock, now()) && card.is_some() {
+                    std::fs::remove_file(LISTENING).inspect_err(|e| log::error!("sd: beacons: {e}")).ok();
+                }
+            }
             Some(Action::Bench) if usb == Usb::Connected => bench.toggle(now(), &link),
             _ => {}
         }
         for key in keyboard.poll(now()).iter().flat_map(|event| Key::parse(event)) {
+            if beacons.listening() {
+                beacons.touched(now());
+                continue;
+            }
             if key == Key::Enter {
                 let again = last_enter.replace(now()).is_some_and(|t| now() < t + ENTER_PAUSE_MS);
                 if !input.is_open() && !again && usb == Usb::Connected && ui.page == Page::Range {
@@ -216,7 +283,7 @@ fn main() -> anyhow::Result<()> {
             link.chat(ui.peer).unread = 0;
         }
 
-        let view = (View::new(ui, SELF, usb, sd, &hosts, &link, &bench, &input, now()), auto_turn.turn());
+        let view = (View::new(ui, SELF, usb, sd, &hosts, &link, &bench, &beacons, &files, &input, now()), auto_turn.turn());
         if shown.as_ref() != Some(&view) {
             let mut turned = Turned(&mut canvas, view.1);
             view.0.draw(&mut turned);
@@ -236,6 +303,10 @@ fn main() -> anyhow::Result<()> {
             let area = view.1.area_to_panel(&input_area(turned.size()), lcd.size());
             lcd.blit_area(&canvas, &area);
             shown_input = input.clone();
+        }
+        if lit != beacons.lit(now()) {
+            lit = !lit;
+            lcd.brightness(if lit { 100 } else { 0 })?;
         }
         if let Some(unix) = link.range.clock.save_due(now()) {
             match sys::esp!(unsafe { tab5_rtc_write(to_rtc(unix).as_ptr()) }) {
@@ -279,6 +350,20 @@ fn main() -> anyhow::Result<()> {
             hosts.eager(chat.peer(), chat.waiting_count() > 0, now());
         }
 
+        beacons.update(&link.range.clock, now(), usb == Usb::Connected);
+        for row in std::mem::take(&mut beacons.rows) {
+            log::info!("beacon {row}");
+            if let Some(result) = beacon_csv.as_mut().map(|b| b.push(row)) {
+                sd = match result {
+                    Ok(()) => Sd::Logging { rows: beacon_csv.as_ref().map_or(0, |b| b.rows) },
+                    Err(e) => {
+                        log::error!("sd: beacons: {e}");
+                        Sd::Failed
+                    }
+                };
+            }
+        }
+
         for row in std::mem::take(&mut bench.rows) {
             log::info!("bench {}", row.csv());
             if let Some(Err(e)) = bench_csv.as_mut().map(|b| b.push(row.csv())) {
@@ -293,16 +378,18 @@ fn main() -> anyhow::Result<()> {
         };
         let mut rows: Vec<Row> = Vec::new();
         let benching = bench.busy(now());
-        let hold = usb == Usb::Connected && (benching || bench.starting());
-        if benching || usb != Usb::Connected {
+        let hold = beacons.listening() || (usb == Usb::Connected && (benching || bench.starting()));
+        if benching || beacons.listening() || usb != Usb::Connected {
             host.drop_answer();
         }
-        if !hold && !host.busy() && usb == Usb::Connected && link.idle(now()) {
+        // Nothing unasked beside a measurement.
+        let open = matches!(ui.page, Page::Network | Page::Messages);
+        if open && !hold && !host.busy() && usb == Usb::Connected && link.idle(now()) {
             if let Some(address) = hosts.due(now(), link.range.running()) {
                 host.ping(address, hosts.seq(), now());
             }
         }
-        if let Some((to, piece)) = host.packet(now()).filter(|_| !link.waiting(now())) {
+        if let Some((to, piece)) = host.packet(now()).filter(|_| !link.waiting(now()) && !beacons.listening()) {
             match modem.send(now(), Target::Address { address: to as u16, channel: CONFIG.channel }, piece) {
                 Ok(us) => {
                     log::info!("tx IP to={to} len={}{}", piece.len(), if host.pinging() { " ping" } else { "" });
@@ -338,7 +425,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        if link.wants_status() && !benching {
+        if link.wants_status() && !benching && !beacons.listening() {
             match modem.ask_status(now(), MayLosePacket) {
                 Ok(()) => link.asked(),
                 Err(Error::Busy { .. }) => {} // next time around
@@ -355,6 +442,18 @@ fn main() -> anyhow::Result<()> {
         loop {
             match modem.poll(checked) {
                 Ok(Some(Event::Received { at_ms, item })) => {
+                    if beacons.listening() {
+                        let clock = &link.range.clock;
+                        match &item {
+                            Rx::Packet(p, rssi) => beacons.receive(clock, &p.encode(), *rssi, at_ms),
+                            Rx::Text(t, rssi) => beacons.receive(clock, &t.encode(), *rssi, at_ms),
+                            Rx::Raw(raw) => {
+                                let (data, rssi) = split_rssi(raw);
+                                beacons.receive(clock, data, rssi, at_ms);
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(&item, Rx::Raw(raw) if bench.receive(raw, at_ms)) {
                         continue;
                     }

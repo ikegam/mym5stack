@@ -36,7 +36,7 @@ pub fn mount(slot: SDMMC0<'static>, pins: Pins) -> anyhow::Result<MountedSd> {
     let c = card.card();
     let mb = c.csd.capacity as u64 * c.csd.sector_size as u64 / (1024 * 1024);
     log::info!("sd: {mb} MB card at {} kHz", c.real_freq_khz);
-    Ok(MountedFatfs::mount(Fatfs::new_sdcard(0, card)?, "/sd", 4)?)
+    Ok(MountedFatfs::mount(Fatfs::new_sdcard(0, card)?, "/sd", 8)?)
 }
 
 fn power_on() -> anyhow::Result<()> {
