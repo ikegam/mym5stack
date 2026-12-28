@@ -142,6 +142,9 @@ Others reach it by `ping`, `coap://10.220.0.3` with `/msg` (POST text) and
 make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 ```
 
+`APP=lora0` is a smaller app for IP only: the same `pipeattach` code as on the
+computers, with ESP-IDF's lwIP above it. Built, but not yet run on hardware.
+
 - `make records OUT=dir` copies the card's CSV files over USB-C while the app
   runs, also during a test (needs Ruby; about 1 s a file). `ruby
   tools/lora_records.rb ls`, `beacon on` and `beacon off` work too.

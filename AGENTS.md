@@ -188,6 +188,17 @@ and driver sources.
 - Integer overflow in a `const fn` wraps silently in release builds; it is not
   a compile error. Check ranges with `assert!`.
 
+## IP over LoRa with sockets (lora0 app)
+
+Built, but **not yet run on hardware**.
+
+- `pipeattach` (its own repository, `rev` in `boards/tab5/Cargo.toml`) decides
+  what goes to the dongle and when; `src/lwip.rs` is the interface of lwIP above
+  it. Programs use `std::net`.
+- An lwIP interface may only be changed by lwIP's own thread: `tcpip_callback`.
+  That and `tcpip_input` are missing in the generated bindings.
+- It has nothing of lora_range's own packets (range test, old beacon).
+
 ## Japanese text and the LLM
 
 - Japanese text: `u8g2-fonts` `u8g2_font_b16_t_japanese3` scaled 2x.

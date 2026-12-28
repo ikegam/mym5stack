@@ -979,6 +979,7 @@ dependencies = [
  "esp-idf-svc",
  "log",
  "m5-common",
+ "pipeattach",
  "u8g2-fonts",
 ]
 
@@ -1088,6 +1089,16 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+
+[[package]]
+name = "pipeattach"
+version = "0.1.0"
+source = "git+https://github.com/ikegam/pipeattach?rev=a5cd7d086cb33b0c8d45a3f98c0330a8f4254ad2#a5cd7d086cb33b0c8d45a3f98c0330a8f4254ad2"
+dependencies = [
+ "cc",
+ "coap-lite",
+ "libc",
+]
 
 [[package]]
 name = "prettyplease"

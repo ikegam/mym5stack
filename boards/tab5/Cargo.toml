@@ -18,6 +18,11 @@ harness = false
 name = "lora_range"
 harness = false
 
+# IP over LoRa with the pipeattach library and lwIP: `make fwup APP=lora0`
+[[bin]]
+name = "lora0"
+harness = false
+
 [profile.release]
 opt-level = "s"
 
@@ -36,6 +41,8 @@ esp-idf-svc = "0.53"
 m5-common = { path = "../../common" }
 embedded-graphics = "0.8"
 u8g2-fonts = "0.8"
+# After a change there, push it and update `rev`.
+pipeattach = { git = "https://github.com/ikegam/pipeattach", rev = "a5cd7d086cb33b0c8d45a3f98c0330a8f4254ad2" }
 
 [build-dependencies]
 embuild = "0.33"
