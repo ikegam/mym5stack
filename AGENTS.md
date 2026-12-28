@@ -190,7 +190,7 @@ and driver sources.
 
 ## IP over LoRa with sockets (lora0 app)
 
-Starts on the Tab5 and draws its screen, but **not yet used with a dongle**.
+Has sent beacons over the air from the Tab5; **ping and TCP not yet tried** there.
 
 - `pipeattach` (its own repository, `rev` in `boards/tab5/Cargo.toml`) decides
   what goes to the dongle and when; `src/lwip.rs` is the interface of lwIP above
