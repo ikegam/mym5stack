@@ -11,7 +11,8 @@
 export WIFI_SSID WIFI_PASS
 # E220 addresses for APP=lora_range: this dongle's own, and the one at home
 # LORA_HOSTS names the stations, such as 1=lager,2=session,3=tab5
-export LORA_SELF LORA_HOME LORA_HOSTS
+# LORA_BEACON is the value (0 to 15) that APP=lora0 sends; without it, none
+export LORA_SELF LORA_HOME LORA_HOSTS LORA_BEACON
 
 # espup / espflash / ldproxy live here after `make setup`
 export PATH := $(HOME)/.cargo/bin:$(PATH)
@@ -92,6 +93,13 @@ setup:
 	@echo ""
 	@echo "Done. Add your user to the serial group if flashing fails with EACCES:"
 	@echo "  sudo usermod -aG uucp $$USER   (Arch)   /   dialout (Debian/Ubuntu)"
+
+# pipeattach compiles one C file, and cargo cannot find ESP-IDF's compiler by
+# itself. ESP-IDF's first build installs it: if that stops here, run make again.
+export CC_riscv32imafc_esp_espidf ?= $(lastword $(sort $(wildcard \
+	$(HOME)/.espressif/tools/riscv32-esp-elf/*/riscv32-esp-elf/bin/riscv32-esp-elf-gcc)))
+# ESP-IDF passes floats in registers on the ESP32-P4; the cc crate assumes not.
+export CFLAGS_riscv32imafc_esp_espidf ?= -mabi=ilp32f
 
 build:
 	@# esp-idf-sys doesn't watch C components; it does watch sdkconfig.defaults,

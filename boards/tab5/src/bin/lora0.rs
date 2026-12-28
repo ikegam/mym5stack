@@ -4,8 +4,9 @@
 //!
 //! It is 10.220.0.N and fd0a:dc00:e220::ff:fe00:N, N being LORA_SELF. It answers
 //! pings, takes a TCP connection on port 5000 and says how much came, and counts
-//! the beacons on UDP port 5009. By itself it sends nothing. The dongle and a
-//! computer can't be plugged in together, so the log is also on the screen.
+//! the beacons on UDP port 5009. Built with LORA_BEACON=0..15 it also sends that
+//! value there, to everyone, and nothing else by itself. The dongle and a computer
+//! can't be plugged in together, so the log is also on the screen; a tap lights it.
 
 #[allow(dead_code)]
 #[path = "../display.rs"]
@@ -15,24 +16,30 @@ mod display;
 mod lora_serial;
 #[path = "../lwip.rs"]
 mod lwip;
+#[allow(dead_code)]
+#[path = "../touch.rs"]
+mod touch;
 
-use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
-use embedded_graphics::mono_font::{ascii::FONT_10X20, MonoTextStyle};
-use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::prelude::*;
-use embedded_graphics::text::Text;
 use esp_idf_svc::sys;
+use m5_common::lora::clock::from_rtc;
 use m5_common::lora::e220::Transport;
-use pipeattach::{kiss, wanted, Interface, Link};
+use m5_common::lora::status::{self, Dongle, Heard, Status};
+use pipeattach::{kiss, wanted, Event, Interface, Link};
 
-use display::{Lcd, HEIGHT, WIDTH};
+use display::{Lcd, Offscreen, HEIGHT};
 use lora_serial::{LoraSerial, State};
 use lwip::Tun;
+use touch::Touch;
+
+extern "C" {
+    fn tab5_rtc_read(time: *mut u8) -> sys::esp_err_t;
+}
 
 const SELF: u8 = match option_env!("LORA_SELF") {
     Some(s) if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => s.as_bytes()[0] - b'0',
@@ -41,14 +48,26 @@ const SELF: u8 = match option_env!("LORA_SELF") {
 const BAUD: u32 = 115_200;
 const TCP: u16 = 5000;
 const BEACON: u16 = 5009;
+/// The value to send, if any, and how often.
+const VALUE: Option<&str> = option_env!("LORA_BEACON");
+const BEACON_EVERY: Duration = Duration::from_secs(4);
+/// The screen goes dark this long after the start or a tap.
+const LIGHT_MS: u64 = 120_000;
 /// Like the route on the computers: the largest that goes out in 3 pieces.
 const MTU: u16 = 570;
 const QUEUE: usize = 50;
 /// The loop's pace while nothing arrives; packets from the IP stack wait so long.
 const LOOP_MS: u64 = 20;
-const LINE: i32 = 24;
 const LINES: usize = 50;
-const COLUMNS: usize = 70;
+/// Beacons are sent only while the dongle is there.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// From the threads, for the screen.
+enum Say {
+    Line(String),
+    Sent(String),
+    Heard(u8, String),
+}
 
 fn main() -> anyhow::Result<()> {
     sys::link_patches();
@@ -56,26 +75,46 @@ fn main() -> anyhow::Result<()> {
     let boot = Instant::now();
     let now = move || boot.elapsed().as_millis() as u64;
     let mut lcd = Lcd::new()?;
+    let mut canvas = Offscreen::new(0..HEIGHT as i32);
 
     let address = Ipv4Addr::new(10, 220, 0, SELF);
     let address6 = Ipv6Addr::new(0xfd0a, 0xdc00, 0xe220, 0, 0, 0xff, 0xfe00, SELF as u16);
     let tun = Tun::new(address, address6, MTU, QUEUE)?;
     let (say, said) = channel();
     serve(say.clone())?;
-    count_beacons(say)?;
+    count_beacons(say.clone())?;
+    let unix = unix_at_boot(now());
+    let value = VALUE.filter(|v| !v.is_empty());
+    if let Some(value) = value {
+        send_beacons(value, unix, say)?;
+    }
 
     let mut link = Link::new("e220", unsafe { sys::esp_random() } as u16).expect("a known modem");
     link.interface(Interface { address: address.octets(), ipv6: true, ports: None });
     let mut decoder = kiss::Decoder::default();
     let mut port = LoraSerial::start(BAUD, now)?;
-    let mut lines = VecDeque::from([format!("lora0: {address}, {address6}")]);
-    let (mut connected, mut changed) = (false, true);
-    lcd.brightness(60)?;
+    let mut status = Status {
+        address: address.to_string(),
+        beacon: value.map(|v| (v.into(), BEACON_EVERY.as_secs())),
+        log: vec![address6.to_string()],
+        ..Default::default()
+    };
+    let (mut connected, mut shown) = (false, None);
+    let touch = Touch::start().inspect_err(|e| log::warn!("touch: {e}")).ok();
+    let (mut lit, mut light_until) = (false, LIGHT_MS);
     loop {
+        if touch.as_ref().and_then(Touch::take_tap).is_some() {
+            light_until = now() + LIGHT_MS;
+        }
+        if lit != (now() < light_until) {
+            lit = !lit;
+            lcd.brightness(if lit { 60 } else { 0 })?;
+        }
         if connected != (port.state() == State::Connected) {
             connected = !connected;
-            lines.push_back(format!("dongle: {}", if connected { "connected" } else { "gone" }));
-            changed = true;
+            CONNECTED.store(connected, Ordering::Relaxed);
+            status.dongle = if connected { Dongle::Silent } else { Dongle::Absent };
+            status.log.push(format!("dongle: {}", if connected { "connected" } else { "gone" }));
         }
         if connected {
             if let Some(bytes) = link.next(now()) {
@@ -90,13 +129,31 @@ fn main() -> anyhow::Result<()> {
         }
         while let Some(event) = link.log() {
             log::info!("{event}");
-            lines.push_back(event.to_string());
-            changed = true;
+            match event {
+                Event::Ready(_) if connected => status.dongle = Dongle::Ready,
+                Event::NoAnswer if connected => status.dongle = Dongle::Silent,
+                _ => {}
+            }
+            status.log.push(event.to_string());
         }
-        while let Ok(line) = said.try_recv() {
+        while let Ok(what) = said.try_recv() {
+            let line = match what {
+                Say::Line(line) => line,
+                Say::Sent(text) => {
+                    status.sent += 1;
+                    format!("sent: {text}")
+                }
+                Say::Heard(from, text) => {
+                    let line = format!("beacon from {from}: {text}");
+                    match status.heard.iter_mut().find(|h| h.from == from) {
+                        Some(h) => (h.count, h.text) = (h.count + 1, text),
+                        None => status.heard.push(Heard { from, text, count: 1 }),
+                    }
+                    line
+                }
+            };
             log::info!("{line}");
-            lines.push_back(line);
-            changed = true;
+            status.log.push(line);
         }
         while link.idle() {
             let Some(frame) = tun.read() else { break };
@@ -106,9 +163,15 @@ fn main() -> anyhow::Result<()> {
         }
         // Drawing takes longer than the pause within a packet, but the time of
         // arrival is noted by the thread that reads.
-        if changed {
-            draw(&mut lcd, &mut lines);
-            changed = false;
+        status.log.drain(..status.log.len().saturating_sub(LINES));
+        status.clock = (unix > 0).then(|| {
+            let minutes = (unix + now() / 1000) / 60 + 9 * 60; // Japan
+            format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
+        });
+        if lit && shown.as_ref() != Some(&status) {
+            status::draw(&mut canvas, &status);
+            lcd.blit(&canvas);
+            shown = Some(status.clone());
         }
         let wait = link.wake().map_or(LOOP_MS, |w| w.saturating_sub(now()).min(LOOP_MS));
         port.wait(wait.max(1) as u32);
@@ -124,20 +187,8 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-fn draw(lcd: &mut Lcd, lines: &mut VecDeque<String>) {
-    lines.drain(..lines.len().saturating_sub(LINES));
-    lcd.clear(Rgb565::BLACK).ok();
-    let style = MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE);
-    for (i, line) in lines.iter().enumerate() {
-        let line: String = line.chars().take(COLUMNS).collect();
-        Text::new(&line, Point::new(10, (i as i32 + 1) * LINE), style).draw(lcd).ok();
-    }
-    debug_assert!(LINES as i32 * LINE < HEIGHT as i32 && COLUMNS as u32 * 10 < WIDTH);
-    lcd.flush();
-}
-
 /// Says how many bytes came, once the other side has sent all.
-fn serve(say: Sender<String>) -> anyhow::Result<()> {
+fn serve(say: Sender<Say>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", TCP))?;
     let take = move |mut stream: TcpStream| -> std::io::Result<String> {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
@@ -153,20 +204,51 @@ fn serve(say: Sender<String>) -> anyhow::Result<()> {
     };
     std::thread::Builder::new().name("tcp".into()).stack_size(8192).spawn(move || {
         for stream in listener.incoming().flatten() {
-            say.send(take(stream).unwrap_or_else(|e| format!("tcp: {e}"))).ok();
+            say.send(Say::Line(take(stream).unwrap_or_else(|e| format!("tcp: {e}")))).ok();
         }
     })?;
     Ok(())
 }
 
-fn count_beacons(say: Sender<String>) -> anyhow::Result<()> {
+fn count_beacons(say: Sender<Say>) -> anyhow::Result<()> {
     let socket = UdpSocket::bind(("0.0.0.0", BEACON))?;
     std::thread::Builder::new().name("beacon".into()).stack_size(8192).spawn(move || {
-        let (mut buffer, mut count) = ([0; 100], 0);
+        let mut buffer = [0; 100];
         while let Ok((n, from)) = socket.recv_from(&mut buffer) {
-            count += 1;
-            let text = String::from_utf8_lossy(&buffer[..n]);
-            say.send(format!("beacon {count} from {}: {}", from.ip(), text.trim())).ok();
+            let IpAddr::V4(ip) = from.ip() else { continue };
+            let text = String::from_utf8_lossy(&buffer[..n]).trim().into();
+            say.send(Say::Heard(ip.octets()[3], text)).ok();
+        }
+    })?;
+    Ok(())
+}
+
+/// Unix time when the Tab5 started, by its clock chip; 0 if that isn't set.
+fn unix_at_boot(now: u64) -> u64 {
+    let mut time = [0; 7];
+    match unsafe { tab5_rtc_read(time.as_mut_ptr()) } {
+        sys::ESP_OK => from_rtc(time).map_or(0, |t| (t as u64).saturating_sub(now / 1000)),
+        e => {
+            log::warn!("rtc: no usable time ({e:#x})");
+            0
+        }
+    }
+}
+
+/// "VALUE UNIXTIME", as exp/19's ip-beacon.service sends it.
+fn send_beacons(value: &'static str, unix: u64, say: Sender<Say>) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+    socket.set_broadcast(true)?;
+    let to = (Ipv4Addr::new(10, 220, 0, 255), BEACON);
+    std::thread::Builder::new().name("send".into()).stack_size(8192).spawn(move || {
+        loop {
+            if CONNECTED.load(Ordering::Relaxed) {
+                let time = unix + unsafe { sys::esp_timer_get_time() } as u64 / 1_000_000;
+                let text = format!("{value} {time}");
+                let result = socket.send_to(format!("{text}\n").as_bytes(), to);
+                say.send(result.map_or_else(|e| Say::Line(format!("beacon: {e}")), |_| Say::Sent(text))).ok();
+            }
+            std::thread::sleep(BEACON_EVERY);
         }
     })?;
     Ok(())

@@ -20,14 +20,14 @@ use super::link::Link;
 use super::net::NET;
 use super::range::RECENT;
 
-const MARGIN: i32 = 28;
+pub(super) const MARGIN: i32 = 28;
 /// Width of an ASCII character of the 16 px font; kanji are twice as wide.
-const CELL: i32 = 8;
+pub(super) const CELL: i32 = 8;
 /// Messages and the input line: double-size text after a label.
-const LINE_H: i32 = 40;
+pub(super) const LINE_H: i32 = 40;
 const LABEL_W: i32 = 8 * CELL * 2;
 const INPUT_H: i32 = 2 * LINE_H + 16;
-const HEADER_H: i32 = 72;
+pub(super) const HEADER_H: i32 = 72;
 const ALERT_H: i32 = 52;
 const TABS_H: i32 = 88;
 const CARD_H: i32 = 112;
@@ -37,18 +37,18 @@ const PHRASE_H: i32 = 68;
 const BUTTON_H: i32 = 84;
 const BENCH_LINE_H: i32 = 50;
 
-const BG: Rgb565 = Rgb565::WHITE;
-const INK: Rgb565 = Rgb565::BLACK;
+pub(super) const BG: Rgb565 = Rgb565::WHITE;
+pub(super) const INK: Rgb565 = Rgb565::BLACK;
 const INPUT_BG: Rgb565 = Rgb565::new(31, 62, 22);
-const GOOD: Rgb565 = Rgb565::new(0, 28, 4);
-const BAD: Rgb565 = Rgb565::new(22, 0, 0);
-const OFF: Rgb565 = Rgb565::new(15, 30, 15);
-const PALE: Rgb565 = Rgb565::new(27, 55, 27);
+pub(super) const GOOD: Rgb565 = Rgb565::new(0, 28, 4);
+pub(super) const BAD: Rgb565 = Rgb565::new(22, 0, 0);
+pub(super) const OFF: Rgb565 = Rgb565::new(15, 30, 15);
+pub(super) const PALE: Rgb565 = Rgb565::new(27, 55, 27);
 
 /// Ready to send without a keyboard.
 pub const PHRASES: [&str; 4] = ["了解", "いまどこ？", "これから帰ります", "少し遅れます"];
 
-type Area = (i32, i32, i32, i32);
+pub(super) type Area = (i32, i32, i32, i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -639,7 +639,7 @@ pub fn draw_input<D: DrawTarget<Color = Rgb565> + OriginDimensions>(d: &mut D, i
     fill(d, (end.0, end.1, 4, 32), INK);
 }
 
-fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, (x, y, w, h): Area, color: Rgb565) {
+pub(super) fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, (x, y, w, h): Area, color: Rgb565) {
     d.fill_solid(&rectangle((x, y, w.max(0), h.max(0))), color).ok();
 }
 
@@ -648,18 +648,18 @@ fn font() -> FontRenderer {
 }
 
 /// Received bytes as text the font can draw.
-fn printable(bytes: &[u8]) -> String {
+pub(super) fn printable(bytes: &[u8]) -> String {
     let font = font();
     let known = |c: char| font.get_rendered_dimensions(c, Point::zero(), VerticalPosition::Top).is_ok();
     String::from_utf8_lossy(bytes).chars().map(|c| if !c.is_control() && known(c) { c } else { '.' }).collect()
 }
 
-fn cells(s: &str) -> i32 {
+pub(super) fn cells(s: &str) -> i32 {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }
 
 /// As much of `s` as fits on a line across a screen of this width.
-fn cut(s: &str, width: i32, scale: i32) -> String {
+pub(super) fn cut(s: &str, width: i32, scale: i32) -> String {
     fit(s, (width - 2 * MARGIN) / (CELL * scale))
 }
 
@@ -680,7 +680,7 @@ fn wrap(s: &str, width: i32) -> Vec<String> {
 }
 
 /// The 16 px font with every pixel drawn as a `scale`² square.
-fn text<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, x: i32, y: i32, scale: i32, color: Rgb565) {
+pub(super) fn text<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, x: i32, y: i32, scale: i32, color: Rgb565) {
     let mut scaled = Scaled { d, origin: Point::new(x, y), scale };
     font().render(s, Point::zero(), VerticalPosition::Top, FontColor::Transparent(color), &mut scaled).ok();
 }

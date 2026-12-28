@@ -19,6 +19,7 @@ pub mod range;
 pub mod records;
 pub mod romaji;
 pub mod screen;
+pub mod status;
 pub mod store;
 
 /// The modem driver, which also has the packets.

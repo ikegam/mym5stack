@@ -42,7 +42,7 @@ m5-common = { path = "../../common" }
 embedded-graphics = "0.8"
 u8g2-fonts = "0.8"
 # After a change there, push it and update `rev`.
-pipeattach = { git = "https://github.com/ikegam/pipeattach", rev = "a5cd7d086cb33b0c8d45a3f98c0330a8f4254ad2" }
+pipeattach = { git = "https://github.com/ikegam/pipeattach", rev = "c39055c1a405cbfdd5cbb739d9590860799b6719" }
 
 [build-dependencies]
 embuild = "0.33"

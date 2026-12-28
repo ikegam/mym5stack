@@ -190,13 +190,19 @@ and driver sources.
 
 ## IP over LoRa with sockets (lora0 app)
 
-Built, but **not yet run on hardware**.
+Starts on the Tab5 and draws its screen, but **not yet used with a dongle**.
 
 - `pipeattach` (its own repository, `rev` in `boards/tab5/Cargo.toml`) decides
   what goes to the dongle and when; `src/lwip.rs` is the interface of lwIP above
   it. Programs use `std::net`.
 - An lwIP interface may only be changed by lwIP's own thread: `tcpip_callback`.
   That and `tcpip_input` are missing in the generated bindings.
+- `LORA_BEACON=0..15` at build time makes it send that value every 4 s while the
+  dongle is connected. Set `LORA_SELF` too: the default 3 may be taken.
+- The screen is `common/src/lora/status.rs`; draw it on a computer with
+  `cd common && cargo run --example lora0_preview -- out.ppm`.
+- pipeattach compiles tncattach's KISS.c; the Makefile passes the compiler and
+  the float ABI. A plain `cargo build` needs the same two variables.
 - It has nothing of lora_range's own packets (range test, old beacon).
 
 ## Japanese text and the LLM
