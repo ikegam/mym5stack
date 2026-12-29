@@ -1093,7 +1093,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "pipeattach"
 version = "0.1.0"
-source = "git+https://github.com/ikegam/pipeattach?rev=c39055c1a405cbfdd5cbb739d9590860799b6719#c39055c1a405cbfdd5cbb739d9590860799b6719"
+source = "git+https://github.com/ikegam/pipeattach?rev=ee21e0838b2b60d858bdee751714a09456fbe6b0#ee21e0838b2b60d858bdee751714a09456fbe6b0"
 dependencies = [
  "cc",
  "coap-lite",

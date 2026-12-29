@@ -190,7 +190,8 @@ and driver sources.
 
 ## IP over LoRa with sockets (lora0 app)
 
-Has sent beacons over the air from the Tab5; **ping and TCP not yet tried** there.
+Over the air from the Tab5: beacons, ping (4 of 6) and 600 bytes of TCP (4 of 5,
+19-37 s) worked with the revision before; **the present one is only built**.
 
 - `pipeattach` (its own repository, `rev` in `boards/tab5/Cargo.toml`) decides
   what goes to the dongle and when; `src/lwip.rs` is the interface of lwIP above
