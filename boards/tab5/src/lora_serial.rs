@@ -19,6 +19,9 @@ const WRITE_MS: u32 = 500;
 /// How long the receiving thread waits at a time.
 const READ_MS: u32 = 50;
 
+/// An ESP32-C6 with its own USB port, such as the IEEE 802.15.4 modem.
+#[allow(dead_code)]
+pub const ESPRESSIF: (u16, u16) = (0x303a, 0x1001);
 /// The CH340 on the dongle.
 pub const DONGLE: (u16, u16) = (0x1a86, 0x7523);
 
@@ -68,6 +71,14 @@ impl LoraSerial {
             2 => State::Connected,
             _ => State::Attached(vid, pid),
         }
+    }
+
+    /// VID and PID of what is plugged in, 0 if nothing.
+    #[allow(dead_code)]
+    pub fn device(&self) -> (u16, u16) {
+        let (mut vid, mut pid) = (0, 0);
+        unsafe { lora_serial_state(&mut vid, &mut pid) };
+        (vid, pid)
     }
 
     fn take(&mut self, chunk: Option<(u64, Vec<u8>)>) {

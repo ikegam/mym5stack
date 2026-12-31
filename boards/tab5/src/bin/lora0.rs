@@ -1,11 +1,14 @@
-//! The Tab5 on the IP network over LoRa, with the same code as the computers:
+//! The Tab5 on the IP network over LoRa or IEEE 802.15.4, with the same code as the computers:
 //! pipeattach's library below, ESP-IDF's own IP stack (lwIP) above, and sockets
-//! for the programs. An E220 dongle is on the USB-A port. No WiFi.
+//! for the programs. An E220 dongle, or an ESP32-C6 with
+//! pipeattach's firmware/ieee802154, is on the USB-A port. No WiFi.
 //!
-//! It is 10.220.0.N and fd0a:dc00:e220::ff:fe00:N, N being LORA_SELF. It answers
+//! With LoRa it is 10.220.0.N and fd0a:dc00:e220::ff:fe00:N, N being LORA_SELF,
+//! with 802.15.4 10.222.0.N and fd0a:dc00:e154::ff:fe00:N. It starts again when
+//! the other kind is plugged in. It answers
 //! pings, takes a TCP connection on port 5000 and says how much came, and counts
 //! the beacons on UDP port 5009. Built with LORA_BEACON=0..15 it also sends that
-//! value there, to everyone, and nothing else by itself. The dongle and a computer
+//! value there, to everyone, and nothing else by itself. A large dongle and a computer
 //! can't be plugged in together, so the log is also on the screen; a tap lights it.
 
 #[allow(dead_code)]
@@ -33,7 +36,7 @@ use m5_common::lora::status::{self, Dongle, Heard, Status};
 use pipeattach::{kiss, wanted, Event, Interface, Link};
 
 use display::{Lcd, Offscreen, HEIGHT};
-use lora_serial::{LoraSerial, State};
+use lora_serial::{LoraSerial, State, ESPRESSIF};
 use lwip::Tun;
 use touch::Touch;
 
@@ -53,11 +56,24 @@ const VALUE: Option<&str> = option_env!("LORA_BEACON");
 const BEACON_EVERY: Duration = Duration::from_secs(4);
 /// The screen goes dark this long after the start or a tap.
 const LIGHT_MS: u64 = 120_000;
-/// Like the route on the computers: the largest that goes out in 3 pieces.
-const MTU: u16 = 570;
+
+/// What depends on the kind of modem.
+struct Radio {
+    modem: &'static str,
+    net: u8,
+    prefix: u16,
+    /// Like the route on the computers.
+    mtu: u16,
+    /// The loop's pace while nothing arrives; packets from the IP stack wait so long.
+    loop_ms: u64,
+}
+/// The MTU is the largest that goes out in 3 pieces.
+const LORA: Radio = Radio { modem: "e220", net: 220, prefix: 0xe220, mtu: 570, loop_ms: 20 };
+const WPAN: Radio = Radio { modem: "ieee802154", net: 222, prefix: 0xe154, mtu: 1280, loop_ms: 2 };
+/// How long to look for a modem at the start. Without one it is LoRa.
+const LOOK_MS: u64 = 4000;
+
 const QUEUE: usize = 50;
-/// The loop's pace while nothing arrives; packets from the IP stack wait so long.
-const LOOP_MS: u64 = 20;
 const LINES: usize = 50;
 /// Beacons are sent only while the dongle is there.
 static CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -77,22 +93,29 @@ fn main() -> anyhow::Result<()> {
     let mut lcd = Lcd::new()?;
     let mut canvas = Offscreen::new(0..HEIGHT as i32);
 
-    let address = Ipv4Addr::new(10, 220, 0, SELF);
-    let address6 = Ipv6Addr::new(0xfd0a, 0xdc00, 0xe220, 0, 0, 0xff, 0xfe00, SELF as u16);
-    let tun = Tun::new(address, address6, MTU, QUEUE)?;
+    let mut port = LoraSerial::start(BAUD, now)?;
+    while port.state() != State::Connected && now() < LOOK_MS {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let is_wpan = |port: &LoraSerial| port.device() == ESPRESSIF;
+    let wpan = is_wpan(&port);
+    let radio = if wpan { WPAN } else { LORA };
+    log::info!("modem: {}", radio.modem);
+    let address = Ipv4Addr::new(10, radio.net, 0, SELF);
+    let address6 = Ipv6Addr::new(0xfd0a, 0xdc00, radio.prefix, 0, 0, 0xff, 0xfe00, SELF as u16);
+    let tun = Tun::new(address, address6, radio.mtu, QUEUE)?;
     let (say, said) = channel();
     serve(say.clone())?;
     count_beacons(say.clone())?;
     let unix = unix_at_boot(now());
     let value = VALUE.filter(|v| !v.is_empty());
     if let Some(value) = value {
-        send_beacons(value, unix, say)?;
+        send_beacons(value, radio.net, unix, say)?;
     }
 
-    let mut link = Link::new("e220", unsafe { sys::esp_random() } as u16).expect("a known modem");
+    let mut link = Link::new(radio.modem, unsafe { sys::esp_random() } as u16).expect("a known modem");
     link.interface(Interface { address: address.octets(), ipv6: true, ports: None });
     let mut decoder = kiss::Decoder::default();
-    let mut port = LoraSerial::start(BAUD, now)?;
     let mut status = Status {
         address: address.to_string(),
         beacon: value.map(|v| (v.into(), BEACON_EVERY.as_secs())),
@@ -112,6 +135,9 @@ fn main() -> anyhow::Result<()> {
         }
         if connected != (port.state() == State::Connected) {
             connected = !connected;
+            if connected && is_wpan(&port) != wpan {
+                unsafe { sys::esp_restart() };
+            }
             CONNECTED.store(connected, Ordering::Relaxed);
             status.dongle = if connected { Dongle::Silent } else { Dongle::Absent };
             status.log.push(format!("dongle: {}", if connected { "connected" } else { "gone" }));
@@ -130,7 +156,7 @@ fn main() -> anyhow::Result<()> {
         while let Some(event) = link.log() {
             log::info!("{event}");
             match event {
-                Event::Ready(_) if connected => status.dongle = Dongle::Ready,
+                Event::Ready(_) | Event::Attached if connected => status.dongle = Dongle::Ready,
                 Event::NoAnswer if connected => status.dongle = Dongle::Silent,
                 _ => {}
             }
@@ -173,7 +199,7 @@ fn main() -> anyhow::Result<()> {
             lcd.blit(&canvas);
             shown = Some(status.clone());
         }
-        let wait = link.wake().map_or(LOOP_MS, |w| w.saturating_sub(now()).min(LOOP_MS));
+        let wait = link.wake().map_or(radio.loop_ms, |w| w.saturating_sub(now()).min(radio.loop_ms));
         port.wait(wait.max(1) as u32);
         let mut buffer = [0; 512];
         loop {
@@ -236,10 +262,10 @@ fn unix_at_boot(now: u64) -> u64 {
 }
 
 /// "VALUE UNIXTIME", as exp/19's ip-beacon.service sends it.
-fn send_beacons(value: &'static str, unix: u64, say: Sender<Say>) -> anyhow::Result<()> {
+fn send_beacons(value: &'static str, net: u8, unix: u64, say: Sender<Say>) -> anyhow::Result<()> {
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
     socket.set_broadcast(true)?;
-    let to = (Ipv4Addr::new(10, 220, 0, 255), BEACON);
+    let to = (Ipv4Addr::new(10, net, 0, 255), BEACON);
     std::thread::Builder::new().name("send".into()).stack_size(8192).spawn(move || {
         loop {
             if CONNECTED.load(Ordering::Relaxed) {

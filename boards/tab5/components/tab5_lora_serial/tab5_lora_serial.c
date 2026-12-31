@@ -1,6 +1,7 @@
 /*
- * CH340 USB-serial dongle on the Tab5's USB-A port (USB 2.0 OTG controller),
- * on top of Espressif's usb_host_ch34x_vcp / usb_host_cdc_acm.
+ * CH340 USB-serial dongle, or an ESP32-C6 with its own USB port, on the Tab5's
+ * USB-A port (USB 2.0 OTG controller), on top of Espressif's
+ * usb_host_ch34x_vcp / usb_host_cdc_acm.
  *
  * Tasks: "usb_lib" runs the USB host library, "USB-CDC" (the driver's own)
  * runs the callbacks below, "lora_usb" opens, closes and reopens the dongle.
@@ -27,12 +28,18 @@ static const char *TAG = "lora_serial";
 #define RX_BUFFER       4096
 /* One USB packet of the CH340, see __wrap_usb_host_transfer_submit. */
 #define IN_TRANSFER     32
-#define OUT_TRANSFER    256
+#define OUT_TRANSFER    512
+/* For devices that end their transfers properly. */
+#define IN_TRANSFER_CDC 512
 #define OPEN_WAIT_MS    500
 #define RETRY_MS        500
 
 #define DEVICE_ID(vid, pid) ((uint32_t)(vid) << 16 | (pid))
 #define DONGLE_ID           DEVICE_ID(NANJING_QINHENG_MICROE_VID, CH340_PID_1)
+/* USB Serial/JTAG of the ESP32-C6 and its relatives. */
+#define ESPRESSIF_VID       0x303A
+#define ESPRESSIF_JTAG_PID  0x1001
+#define ESPRESSIF_ID        DEVICE_ID(ESPRESSIF_VID, ESPRESSIF_JTAG_PID)
 
 static uint32_t baud_rate;
 static StreamBufferHandle_t rx;
@@ -55,7 +62,8 @@ static atomic_uint attached;
 esp_err_t __real_usb_host_transfer_submit(usb_transfer_t *transfer);
 esp_err_t __wrap_usb_host_transfer_submit(usb_transfer_t *transfer)
 {
-    if ((transfer->bEndpointAddress & 0x80) && transfer->num_bytes > IN_TRANSFER) {
+    if ((transfer->bEndpointAddress & 0x80) && transfer->num_bytes > IN_TRANSFER &&
+        atomic_load(&attached) != ESPRESSIF_ID) {
         transfer->num_bytes = IN_TRANSFER;
     }
     return __real_usb_host_transfer_submit(transfer);
@@ -116,7 +124,7 @@ static esp_err_t configure(cdc_acm_dev_hdl_t dev)
 
 static void dongle_task(void *arg)
 {
-    const cdc_acm_host_device_config_t cfg = {
+    cdc_acm_host_device_config_t cfg = {
         .connection_timeout_ms = OPEN_WAIT_MS,
         .out_buffer_size = OUT_TRANSFER,
         .in_buffer_size = IN_TRANSFER,
@@ -127,7 +135,10 @@ static void dongle_task(void *arg)
         ulTaskNotifyTake(pdTRUE, 0);
         atomic_store(&lost, false);
         cdc_acm_dev_hdl_t dev;
-        esp_err_t err = ch34x_vcp_open(CH340_PID_1, 0, &cfg, &dev);
+        const uint32_t id = atomic_load(&attached) == ESPRESSIF_ID ? ESPRESSIF_ID : DONGLE_ID;
+        cfg.in_buffer_size = id == ESPRESSIF_ID ? IN_TRANSFER_CDC : IN_TRANSFER;
+        esp_err_t err = id == ESPRESSIF_ID ? cdc_acm_host_open(ESPRESSIF_VID, ESPRESSIF_JTAG_PID, 0, &cfg, &dev)
+                                           : ch34x_vcp_open(CH340_PID_1, 0, &cfg, &dev);
         if (err != ESP_OK) {
             usb_host_lib_info_t info;
             if (usb_host_lib_info(&info) == ESP_OK && info.num_devices == 0) {
@@ -141,7 +152,7 @@ static void dongle_task(void *arg)
         }
         err = configure(dev);
         if (err == ESP_OK) {
-            atomic_store(&attached, DONGLE_ID);
+            atomic_store(&attached, id);
             xSemaphoreTake(dongle_lock, portMAX_DELAY);
             dongle = dev;
             xSemaphoreGive(dongle_lock);
@@ -208,7 +219,12 @@ esp_err_t lora_serial_write(const uint8_t *buf, size_t len, uint32_t timeout_ms)
     }
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (dongle && !atomic_load(&lost)) {
-        err = cdc_acm_host_data_tx_blocking(dongle, buf, len, timeout_ms);
+        do {
+            const size_t n = len < OUT_TRANSFER ? len : OUT_TRANSFER;
+            err = cdc_acm_host_data_tx_blocking(dongle, buf, n, timeout_ms);
+            buf += n;
+            len -= n;
+        } while (err == ESP_OK && len > 0);
     }
     xSemaphoreGive(dongle_lock);
     return err;
