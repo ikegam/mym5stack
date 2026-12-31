@@ -145,6 +145,9 @@ make fwup BOARD=tab5 APP=lora_range LORA_SELF=3 LORA_HOME=1
 `APP=lora0` is a smaller app for IP only: the same `pipeattach` code as on the
 computers, with ESP-IDF's lwIP above it. With `LORA_BEACON=9` it also sends that value
 every 4 s. These beacons have been received by a PC and a phone; ping and TCP haven't been tried on the Tab5 yet.
+It also takes an ESP32-C6 with pipeattach's IEEE 802.15.4 firmware on the USB-A
+port, and finds out by itself which dongle it is. `APP=bridge` lets the computer
+flash such a C6 through the Tab5, without moving it.
 
 - `make records OUT=dir` copies the card's CSV files over USB-C while the app
   runs, also during a test (needs Ruby; about 1 s a file). `ruby

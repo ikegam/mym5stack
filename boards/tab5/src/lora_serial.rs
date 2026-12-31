@@ -12,6 +12,8 @@ extern "C" {
     fn lora_serial_start(baud: u32) -> esp_err_t;
     fn lora_serial_state(vid: *mut u16, pid: *mut u16) -> core::ffi::c_int;
     fn lora_serial_read(buf: *mut u8, cap: usize, timeout_ms: u32) -> usize;
+    #[allow(dead_code)]
+    fn lora_serial_lines(dtr: bool, rts: bool) -> esp_err_t;
     fn lora_serial_write(buf: *const u8, len: usize, timeout_ms: u32) -> esp_err_t;
 }
 
@@ -71,6 +73,12 @@ impl LoraSerial {
             2 => State::Connected,
             _ => State::Attached(vid, pid),
         }
+    }
+
+    /// Sets DTR and RTS, with which an ESP32 on USB is reset.
+    #[allow(dead_code)]
+    pub fn lines(&self, dtr: bool, rts: bool) -> Result<(), sys::EspError> {
+        sys::esp!(unsafe { lora_serial_lines(dtr, rts) })
     }
 
     /// VID and PID of what is plugged in, 0 if nothing.

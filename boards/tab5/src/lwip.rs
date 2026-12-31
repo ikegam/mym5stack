@@ -81,13 +81,18 @@ extern "C" fn add(setup: *mut c_void) {
         if sys::netif_add(netif, &address, &mask, &none, setup.cast(), Some(init), Some(tcpip_input)).is_null() {
             return log::error!("lwip: no interface");
         }
-        let mut address6 = ip6_addr_t::default();
-        for (word, b) in address6.addr.iter_mut().zip((*setup).address6.octets().chunks(4)) {
-            *word = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
-        }
-        let mut index = 0i8;
-        if sys::netif_add_ip6_address(netif, &address6, &mut index) == OK {
-            sys::netif_ip6_addr_set_state(netif, index, PREFERRED);
+        // ESP-IDF drops all IPv6 if there is no link-local address.
+        let mut local = (*setup).address6.octets();
+        local[..8].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0]);
+        for octets in [local, (*setup).address6.octets()] {
+            let mut address6 = ip6_addr_t::default();
+            for (word, b) in address6.addr.iter_mut().zip(octets.chunks(4)) {
+                *word = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            let mut index = 0i8;
+            if sys::netif_add_ip6_address(netif, &address6, &mut index) == OK {
+                sys::netif_ip6_addr_set_state(netif, index, PREFERRED);
+            }
         }
         sys::netif_set_default(netif);
         sys::netif_set_up(netif);

@@ -157,7 +157,15 @@ fn main() -> anyhow::Result<()> {
             log::info!("{event}");
             match event {
                 Event::Ready(_) | Event::Attached if connected => status.dongle = Dongle::Ready,
-                Event::NoAnswer if connected => status.dongle = Dongle::Silent,
+                Event::NoAnswer if connected => {
+                    status.dongle = Dongle::Silent;
+                    // It may be in its boot loader. pipeattach goes on asking.
+                    if wpan {
+                        port.lines(false, true).ok();
+                        std::thread::sleep(Duration::from_millis(100));
+                        port.lines(false, false).ok();
+                    }
+                }
                 _ => {}
             }
             status.log.push(event.to_string());
@@ -215,7 +223,7 @@ fn main() -> anyhow::Result<()> {
 
 /// Says how many bytes came, once the other side has sent all.
 fn serve(say: Sender<Say>) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", TCP))?;
+    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, TCP))?;
     let take = move |mut stream: TcpStream| -> std::io::Result<String> {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let (mut buffer, mut total, begin) = ([0; 600], 0, Instant::now());

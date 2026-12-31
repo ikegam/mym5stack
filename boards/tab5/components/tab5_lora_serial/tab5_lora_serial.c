@@ -24,8 +24,8 @@
 
 static const char *TAG = "lora_serial";
 
-/* Over 0.3 s of data at 115200 baud, for when the reader is busy drawing. */
-#define RX_BUFFER       4096
+/* For when the reader is busy drawing. */
+#define RX_BUFFER       32768
 /* One USB packet of the CH340, see __wrap_usb_host_transfer_submit. */
 #define IN_TRANSFER     32
 #define OUT_TRANSFER    512
@@ -226,6 +226,17 @@ esp_err_t lora_serial_write(const uint8_t *buf, size_t len, uint32_t timeout_ms)
             len -= n;
         } while (err == ESP_OK && len > 0);
     }
+    xSemaphoreGive(dongle_lock);
+    return err;
+}
+
+esp_err_t lora_serial_lines(bool dtr, bool rts)
+{
+    if (xSemaphoreTake(dongle_lock, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    const esp_err_t err = dongle && !atomic_load(&lost) ? cdc_acm_host_set_control_line_state(dongle, dtr, rts)
+                                                        : ESP_ERR_INVALID_STATE;
     xSemaphoreGive(dongle_lock);
     return err;
 }

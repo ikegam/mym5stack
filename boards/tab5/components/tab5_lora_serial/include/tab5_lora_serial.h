@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -28,6 +29,9 @@ size_t lora_serial_read(uint8_t *buf, size_t cap, uint32_t timeout_ms);
 
 /* ESP_ERR_INVALID_STATE while no dongle is connected. */
 esp_err_t lora_serial_write(const uint8_t *buf, size_t len, uint32_t timeout_ms);
+
+/* DTR and RTS, with which an ESP32 on USB is reset. */
+esp_err_t lora_serial_lines(bool dtr, bool rts);
 
 #ifdef __cplusplus
 }

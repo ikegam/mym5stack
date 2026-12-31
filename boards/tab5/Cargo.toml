@@ -23,6 +23,11 @@ harness = false
 name = "lora0"
 harness = false
 
+# Flashes an ESP32-C6 on the USB-A port from the computer: `make fwup APP=bridge`
+[[bin]]
+name = "bridge"
+harness = false
+
 [profile.release]
 opt-level = "s"
 
@@ -42,7 +47,7 @@ m5-common = { path = "../../common" }
 embedded-graphics = "0.8"
 u8g2-fonts = "0.8"
 # After a change there, push it and update `rev`.
-pipeattach = { git = "https://github.com/ikegam/pipeattach", rev = "e251ddc1fb1840194668a693a7210db278582ae5" }
+pipeattach = { git = "https://github.com/ikegam/pipeattach", rev = "5ac2e69fb6b52b83a296cb83d1918ea2892dde0d" }
 
 [build-dependencies]
 embuild = "0.33"
